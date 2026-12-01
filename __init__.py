@@ -21,7 +21,7 @@ import logging
 import time
 from typing import Any, Mapping
 
-from . import capacity, childreport, delegation_backend, prepare, store
+from . import capacity, childreport, db, delegation_backend, prepare, store
 from . import contract as contract
 from . import telegram_picker as picker
 from .cli import _cli, _register_cli
@@ -166,6 +166,15 @@ def _on_subagent_start(**kw: Any) -> None:
         # A broken reporter must never break the delegation it is watching:
         # the child is about to run, and observers cannot veto work.
         logger.warning("child report: start hook failed", exc_info=True)
+
+    # The lineage edge. This is the ONLY writer of parent_session_id: it is
+    # the one moment the host tells us both ids. Set-once, so a second firing
+    # of the hook cannot rewrite who spawned whom.
+    try:
+        if child_sid and parent_sid:
+            db.set_parent_edge(child_sid, parent_sid)
+    except Exception:
+        logger.warning("could not record the parent edge for %s", child_sid, exc_info=True)
 
     # The capacity ledger row. Same never-breaks-the-delegation rule, in its
     # own try: a reporter failure must not take the ledger write down with
