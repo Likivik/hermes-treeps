@@ -135,7 +135,9 @@ def _retire_checked(
     # tree without a shell in between. `rm -rf` on an unvalidated path is how
     # a traversal bug becomes a data-loss bug.
     shutil.rmtree(ws, ignore_errors=True)
-    db.delete_workspace(str(record.get("repo") or ""), str(record.get("slug") or slug))
+    db.delete_workspace(
+        str(record.get("repo") or ""), str(record.get("slug") or slug), include_bindings=True
+    )
     return f"retired {slug} -> {target}"
 
 

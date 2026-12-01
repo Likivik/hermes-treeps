@@ -48,6 +48,7 @@ def _register_cli(subparser) -> None:
         help="targeted removal of a stale workspace record; refuses live sessions and unforced trees",
     )
     p_forget.add_argument("--slug", required=True, help="the workspace record to forget (by slug)")
+    p_forget.add_argument("--repo", default="", help="disambiguate a slug that exists in several repos")
     p_forget.add_argument(
         "--force",
         action="store_true",
@@ -108,11 +109,22 @@ def _cli_ws_forget(args) -> int:
     slug = str(getattr(args, "slug", "") or "")
     force = bool(getattr(args, "force", False))
 
-    record = None
-    for row in store.db.all_workspaces():
-        if str(row.get("slug") or "") == slug:
-            record = dict(row)
-            break
+    # Every match, not the first: the old loop took whichever repo came first
+    # out of the database, so on a slug shared by two repos it retired an
+    # arbitrary one. An ambiguous slug is now refused unless --repo resolves it.
+    want_repo = str(getattr(args, "repo", "") or "")
+    matches = [
+        dict(row)
+        for row in store.db.all_workspaces()
+        if str(row.get("slug") or "") == slug
+        and (not want_repo or str(row.get("repo") or "") == want_repo)
+    ]
+    if len(matches) > 1:
+        repo_names = sorted(str(r.get("repo") or "") for r in matches)
+        print(f"refused: slug {slug!r} exists in several repos: {', '.join(repo_names)}")
+        print("repeat with --repo <name> to pick one")
+        return 1
+    record = matches[0] if matches else None
     if record is None:
         available = sorted(
             {
@@ -182,12 +194,11 @@ def _cli_ws_forget(args) -> int:
     # (5) ONE transaction: the record and its bindings go together, or
     # neither goes.
     repo = str(record.get("repo") or "")
-    with store.db.transaction() as conn:
-        cur_ws = conn.execute(
-            "DELETE FROM workspaces WHERE repo=? AND slug=?", (repo, slug)
-        )
-        cur_bind = conn.execute("DELETE FROM bindings WHERE slug=?", (slug,))
-        rows_removed = int(cur_ws.rowcount or 0) + int(cur_bind.rowcount or 0)
+    # One call, one transaction, repo-scoped: the old SQL deleted bindings by
+    # slug alone, so a slug shared with another repo took that repo's session
+    # rows with it.
+    counts = store.db.delete_workspace(repo, slug, include_bindings=True)
+    rows_removed = counts["workspaces"] + counts["bindings"] + counts["sessions"]
 
     print(f"forgot {slug} ({path}) - removed {rows_removed} row(s)")
     if snapshot_commit_id:
