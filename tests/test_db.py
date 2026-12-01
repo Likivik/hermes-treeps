@@ -82,3 +82,26 @@ def test_an_existing_database_gets_the_schema_version_row(state_home):
     conn.commit()
     DB.reset()  # bump the generation so the next connect() opens a new connection
     assert DB.get_kv("schema_version") == str(DB.SCHEMA_VERSION), "upgraded db left unversioned"
+
+
+def test_child_history_prune_keeps_the_snapshot_index():
+    """A reclaim row that names a commit is the ONLY pointer to that work."""
+    from datetime import datetime, timedelta, timezone
+
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
+    with DB.transaction() as conn:
+        conn.execute(
+            "INSERT INTO child_runs(child_session_id, parent_session_id, started_at) VALUES(?,?,?)",
+            ("s-old", "p", old),
+        )
+    DB.record_child_reclaim("repo", "kid-empty", reclaimed_at=old)
+    DB.record_child_reclaim("repo", "kid-with-commit", reclaimed_at=old, snapshot_commit_id="abc123")
+
+    counts = DB.prune_child_history(older_than_days=14)
+    assert counts["child_runs"] >= 1
+    assert counts["child_reclaims"] >= 1
+
+    assert DB.read_child_reclaim("repo", "kid-with-commit") is not None, (
+        "the snapshot index must survive retention"
+    )
+    assert DB.read_child_reclaim("repo", "kid-empty") is None

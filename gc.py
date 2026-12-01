@@ -410,6 +410,20 @@ def gc_apply() -> list[str]:
             logger.debug("gc pruned %d workspaceless session row(s)", pruned)
     except Exception as exc:  # a broken prune must not fail the sweep
         logger.warning("gc could not prune workspaceless session rows: %s", exc)
+    # Child bookkeeping grows one row per delegated child, forever. Pruned here
+    # so the sweep that reclaims the trees also forgets the paperwork - but a
+    # reclaim row that names a snapshot commit is NEVER pruned: it is the only
+    # index to work jj still holds (see db.prune_child_history).
+    try:
+        ran = db.prune_child_history()
+        if ran.get("child_runs") or ran.get("child_reclaims"):
+            logger.info(
+                "gc pruned child history: %d run(s), %d reclaim(s)",
+                ran.get("child_runs") or 0,
+                ran.get("child_reclaims") or 0,
+            )
+    except Exception as exc:  # a broken prune must not fail the sweep
+        logger.warning("gc could not prune child history: %s", exc)
     return done
 
 

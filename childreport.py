@@ -383,8 +383,10 @@ def _write_report(
             dirty=dirty_state,
             unpushed=unpushed,
         )
-    except Exception:
-        logger.warning("child report: could not write the report row", exc_info=True)
+    except Exception as exc:
+        from .errors import report as _report
+
+        _report("childreport.write_report", exc)
 
     # The report is written; NOW the tree can go.
     #
