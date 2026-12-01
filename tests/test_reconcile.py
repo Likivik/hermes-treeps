@@ -73,3 +73,16 @@ def test_report_writes_json_and_counts(tmp_path, monkeypatch):
     payload = REC.report(write=True)
     assert payload["total"] == 1
     assert (tmp_path / "plugin-data" / REC.db.PLUGIN_NAME / "reconcile.json").is_file()
+
+
+def test_binding_drift_excludes_chat_rows_and_splits_dead_paths(tmp_path, monkeypatch):
+    (tmp_path / "alive").mkdir()
+    REC.db.write_binding("chat-1", {"mode": "chatting", "repo": "", "slug": "", "path": ""})
+    REC.db.write_binding("orphan-dead", {"repo": "repo", "slug": "gone", "path": str(tmp_path / "missing")})
+    REC.db.write_binding("orphan-live", {"repo": "repo", "slug": "gone2", "path": str(tmp_path / "alive")})
+    monkeypatch.setattr(STORE, "list_workspaces", lambda: [])
+    found = REC.drift()
+    ids = {b["session_id"] for b in found["orphan_binding"]}
+    assert "chat-1" not in ids, "a chat row never claimed a workspace"
+    assert {"orphan-dead", "orphan-live"} <= ids
+    assert [b["session_id"] for b in found["dead_binding_path"]] == ["orphan-dead"]
