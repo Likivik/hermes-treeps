@@ -38,6 +38,8 @@ def drift() -> dict[str, list[dict[str, Any]]]:
         "unrecorded_tree": [],
         "dead_capacity_row": [],
         "pinned_child": [],
+        "orphan_binding": [],
+        "dead_binding_path": [],
     }
 
     for item in store.list_workspaces():
@@ -57,7 +59,51 @@ def drift() -> dict[str, list[dict[str, Any]]]:
     for row in _dead_capacity_rows():
         out["dead_capacity_row"].append(row)
 
+    orphan, dead = _binding_drift()
+    out["orphan_binding"].extend(orphan)
+    out["dead_binding_path"].extend(dead)
+
     return {k: v for k, v in out.items() if v}
+
+
+def _binding_drift() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Bindings whose workspace is gone, split into dead-path and still-alive.
+
+    WHY the ``slug <> ''`` filter: a chat-only or cron session gets a binding
+    with no slug so it has somewhere to record its mode. Those never claimed a
+    workspace, are healthy, and ``prune_workspaceless_bindings`` owns them.
+    Counting them here would report 89 phantom orphans and bury the real ones
+    (measured 2026-12-01: raw 284, minus 89 chat rows = 195 real orphans).
+
+    One SQL pass, no per-row Python loop: this runs on the reconciler, but the
+    binding table is the largest one in the database.
+    """
+    orphan: list[dict[str, Any]] = []
+    dead: list[dict[str, Any]] = []
+    try:
+        conn = db.connect()
+        rows = conn.execute(
+            "SELECT b.session_id, b.repo, b.slug, b.path FROM bindings b"
+            " WHERE COALESCE(b.slug, '') <> ''"
+            "   AND NOT EXISTS (SELECT 1 FROM workspaces w"
+            "                    WHERE w.repo = b.repo AND w.slug = b.slug)"
+        ).fetchall()
+    except Exception:
+        logger.debug("reconcile: could not read bindings", exc_info=True)
+        return orphan, dead
+    for row in rows:
+        item = {
+            "session_id": row["session_id"],
+            "repo": row["repo"],
+            "slug": row["slug"],
+            "path": row["path"],
+            "reason": "binding without a workspace row",
+        }
+        orphan.append(item)
+        path = str(row["path"] or "")
+        if not path or not Path(path).exists():
+            dead.append({**item, "reason": "binding path is gone"})
+    return orphan, dead
 
 
 def _dead_capacity_rows() -> list[dict[str, Any]]:
