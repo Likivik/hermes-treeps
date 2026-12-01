@@ -1551,10 +1551,37 @@ def rebind_workspace_path(repo: str, slug: str, new_path: str) -> None:
         write_binding(sid, payload)
 
 
-def delete_workspace(repo: str, slug: str) -> None:
+def delete_workspace(repo: str, slug: str, *, include_bindings: bool = False) -> dict[str, int]:
+    """Delete a workspace row and its session links. Returns what was removed.
+
+    WHY ``include_bindings`` is opt-in, and not a blanket cascade:
+    ``delete_workspace`` has two callers with opposite needs.
+
+    * ``retire`` / ``forget`` - the workspace is gone for good, and its
+      bindings are debris that would otherwise outlive it forever (measured:
+      195 rows with a real slug and no workspace).
+    * ``_forget_child_records`` (the child reclaim path) - the binding is
+      EVIDENCE: ``capacity.ended_open_rows()`` reads its ``session_ended_at``
+      to close a ghost capacity row. Deleting it there re-opens the capacity
+      leak that #68 closed, the same week it was closed.
+
+    The default is therefore the safe one: rows that carry no evidence.
+    """
+    counts = {"workspaces": 0, "sessions": 0, "bindings": 0}
     with transaction() as conn:
-        conn.execute("DELETE FROM workspace_sessions WHERE repo=? AND slug=?", (repo, slug))
-        conn.execute("DELETE FROM workspaces WHERE repo=? AND slug=?", (repo, slug))
+        counts["sessions"] = int(
+            conn.execute("DELETE FROM workspace_sessions WHERE repo=? AND slug=?", (repo, slug)).rowcount or 0
+        )
+        counts["workspaces"] = int(
+            conn.execute("DELETE FROM workspaces WHERE repo=? AND slug=?", (repo, slug)).rowcount or 0
+        )
+        if include_bindings:
+            counts["bindings"] = int(
+                conn.execute(
+                    "DELETE FROM bindings WHERE repo=? AND slug=?", (repo, slug)
+                ).rowcount or 0
+            )
+    return counts
 
 
 # ── child reclamation index ───────────────────────────────────────────────────

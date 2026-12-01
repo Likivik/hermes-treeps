@@ -140,3 +140,23 @@ def test_forget_refuses_a_user_class_record_without_force(tmp_path, capsys):
     out = capsys.readouterr().out
     assert rc == 1, out
     assert STORE.db.read_workspace(str(ws)) is not None
+
+
+def test_an_ambiguous_slug_is_refused_not_guessed(tmp_path, capsys):
+    """Two repos, one slug: the old lookup took whichever came first."""
+    _record(tmp_path / "a", slug="shared", repo="repo-a")
+    _record(tmp_path / "b", slug="shared", repo="repo-b")
+    code = _cli(slug="shared", force=True, repo="")
+    assert code == 1
+    out = capsys.readouterr().out
+    assert "several repos" in out and "repo-a" in out and "repo-b" in out
+    assert [r for r in STORE.db.all_workspaces() if r.get("slug") == "shared"], "nothing may be deleted on ambiguity"
+
+
+def test_repo_disambiguates_the_same_slug(tmp_path, capsys):
+    _record(tmp_path / "a", slug="shared", repo="repo-a")
+    _record(tmp_path / "b", slug="shared", repo="repo-b")
+    code = _cli(slug="shared", force=True, repo="repo-b")
+    assert code == 0
+    left = [r["repo"] for r in STORE.db.all_workspaces() if r.get("slug") == "shared"]
+    assert left == ["repo-a"], left
