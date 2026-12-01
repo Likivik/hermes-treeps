@@ -105,8 +105,10 @@ def record_start(
                 ),
             )
         return True
-    except Exception:
-        logger.debug("capacity ledger: could not record start for %s", subagent_id, exc_info=True)
+    except Exception as exc:
+        from .errors import report as _report
+
+        _report("capacity.record_start", exc)
         return False
 
 
@@ -128,8 +130,10 @@ def record_stop(subagent_id: str) -> bool:
                 (_utc_now(), subagent_id, subagent_id),
             )
         return True
-    except Exception:
-        logger.debug("capacity ledger: could not record stop for %s", subagent_id, exc_info=True)
+    except Exception as exc:
+        from .errors import report as _report
+
+        _report("capacity.record_stop", exc)
         return False
 
 

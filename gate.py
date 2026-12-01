@@ -405,8 +405,10 @@ def _capacity_block(kw: dict[str, Any]) -> dict[str, Any] | None:
             "Do not retry this same call."
         )
         return {"action": "block", "message": "\n".join(lines)}
-    except Exception:
-        logger.warning("capacity gate: refusing to guess; allowing the call", exc_info=True)
+    except Exception as exc:
+        from .errors import report as _report
+
+        _report("gate.capacity_block", exc)
         return None
 
 

@@ -1077,6 +1077,44 @@ def delete_binding(session_id: str) -> bool:
         return cur.rowcount > 0
 
 
+def prune_child_history(older_than_days: int = 14) -> dict[str, int]:
+    """Drop old child bookkeeping. Returns what was removed.
+
+    WHAT is pruned: ``child_runs`` rows and ``child_reclaims`` rows **without a
+    snapshot commit**.
+
+    WHY ``child_reclaims`` is not prunable as a class: this table IS the index
+    to the snapshot commits of reclaimed children - ``record_child_reclaim``
+    says so outright ("this row IS that index"), and nothing else maps a
+    reclaimed child to the commit that holds its work. jj never auto-gcs, so
+    the commit survives - but with the row gone nothing can find it any more,
+    and a later jj gc is free to evict it. A row that names a commit therefore
+    stays forever, or until someone verifies the commit is pushed.
+
+    Live 2026-12-01: 193 reclaim rows, 6 with a commit id.
+    """
+    cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - older_than_days * 86400))
+    counts = {"child_runs": 0, "child_reclaims": 0}
+    with transaction() as conn:
+        counts["child_runs"] = int(
+            conn.execute(
+                "DELETE FROM child_runs WHERE COALESCE(started_at, '') <> '' AND started_at < ?",
+                (cutoff,),
+            ).rowcount
+            or 0
+        )
+        counts["child_reclaims"] = int(
+            conn.execute(
+                "DELETE FROM child_reclaims"
+                " WHERE COALESCE(snapshot_commit_id, '') = ''"
+                "   AND COALESCE(reclaimed_at, '') <> '' AND reclaimed_at < ?",
+                (cutoff,),
+            ).rowcount
+            or 0
+        )
+    return counts
+
+
 def prune_workspaceless_bindings(older_than_days: int = 1) -> int:
     """Drop session rows that never claimed a workspace. Returns rows deleted.
 
