@@ -246,20 +246,8 @@ CREATE TABLE IF NOT EXISTS child_capacity (
 CREATE INDEX IF NOT EXISTS child_capacity_open_idx
     ON child_capacity(ended_at);
 
--- The lineage edge, in its own table.
---
--- WHY not a column on bindings: subagent_start fires BEFORE the child's
--- workspace (and therefore its binding) exists, so a column on a row that is
--- not there yet silently drops the edge. The edge is a fact about a session,
--- not a property of a workspace record, and it must be writable before the
--- record is.
-CREATE TABLE IF NOT EXISTS session_edges (
-    child_session_id  TEXT PRIMARY KEY,
-    parent_session_id TEXT NOT NULL,
-    created_at        TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS session_edges_parent_idx
-    ON session_edges(parent_session_id);
+-- session_edges is NOT here: it lives in LATE_TABLES, because it must be
+-- created on every open, not only when the schema version changes.
 """"""
 CREATE TABLE IF NOT EXISTS workspaces (
     repo        TEXT NOT NULL,
@@ -456,6 +444,29 @@ CREATE TABLE IF NOT EXISTS child_capacity (
 );
 CREATE INDEX IF NOT EXISTS child_capacity_open_idx
     ON child_capacity(ended_at);
+"""
+
+# Tables that must exist on EVERY open, version gate or not.
+#
+# WHY separate from V5_TABLES: V5_TABLES runs inside _migrate_to_current, which
+# only fires when user_version changes. A table added in a release that keeps
+# the same version would therefore never be created on an install that had
+# already migrated.
+LATE_TABLES = """
+-- The lineage edge, in its own table.
+--
+-- WHY not a column on bindings: subagent_start fires BEFORE the child's
+-- workspace (and therefore its binding) exists, so a column on a row that is
+-- not there yet silently drops the edge. The edge is a fact about a session,
+-- not a property of a workspace record, and it must be writable before the
+-- record is.
+CREATE TABLE IF NOT EXISTS session_edges (
+    child_session_id  TEXT PRIMARY KEY,
+    parent_session_id TEXT NOT NULL,
+    created_at        TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS session_edges_parent_idx
+    ON session_edges(parent_session_id);
 """
 
 # Columns added to a table that already exists in the live install.
@@ -773,6 +784,14 @@ def _open_connection(path: str) -> sqlite3.Connection:
                 # drops, rewrites or retypes a row - so opening an old
                 # database can never lose a live session's binding.
                 _migrate_to_current(conn)
+            # ALWAYS, fresh and existing databases alike. The version gate
+            # above only fires when user_version CHANGES, so a table added to
+            # V5_TABLES in a release that keeps the same version never reaches
+            # an install that already migrated - which is exactly how
+            # session_edges was born missing on the live database.
+            # CREATE TABLE IF NOT EXISTS is a no-op on the second open.
+            conn.executescript(LATE_TABLES)
+            conn.commit()
             # Record the version on the SAME connection, for fresh AND existing
             # databases alike: a future migration reads this row to decide what
             # to do, and an upgraded install must not look like a v1 database.
