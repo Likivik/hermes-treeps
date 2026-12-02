@@ -25,13 +25,17 @@ Contract:
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
-from . import store
+from . import db, store
 from .errors import WorkspaceError
 
 CHILD_PURPOSE_PREFIX = store.CHILD_PURPOSE_PREFIX
+# The tag new child workspaces carry: a type marker, no data in it.
+CHILD_PURPOSE_TAG = store.CHILD_PURPOSE_TAG
+logger = logging.getLogger(__name__)
 
 #: How many slug candidates are tried when the first one is already taken.
 #: The suffix grows with each attempt (``-2``, ``-3``, ...), so 32
@@ -48,7 +52,7 @@ def is_child_workspace(record: dict[str, Any]) -> bool:
     if not isinstance(record, dict):
         return False
     purpose = str(record.get("purpose") or "")
-    return purpose.startswith(CHILD_PURPOSE_PREFIX)
+    return purpose == CHILD_PURPOSE_TAG or purpose.startswith(CHILD_PURPOSE_PREFIX)
 
 
 def _parent_session_id(parent_state: dict[str, Any]) -> str:
@@ -103,7 +107,10 @@ def ensure_child_workspace(session_id: str, parent_state: dict[str, Any], *, tit
             return _fail("child session is already bound to chatting")
 
         # ── idempotency: one child workspace per child session ───────────
-        if existing.get("inherited_from") and str(existing.get("mode") or "") == "repo":
+        # Keyed on the EDGE, not on a copied field: the state stopped carrying
+        # the parent when lineage moved to session_edges, and the edge is the
+        # only place that still knows.
+        if str(existing.get("mode") or "") == "repo" and db.parent_of(session_id):
             existing_path = str(existing.get("path") or "")
             rec = store.read_record(Path(existing_path)) if existing_path else None
             if rec is not None and is_child_workspace(rec):
@@ -116,7 +123,12 @@ def ensure_child_workspace(session_id: str, parent_state: dict[str, Any], *, tit
                 }
 
         parent_session_id = _parent_session_id(parent_state)
-        purpose = f"{CHILD_PURPOSE_PREFIX}{parent_session_id}"
+        # A TYPE TAG, not a carrier: "child" says what this workspace is.
+        # WHO spawned it lives in session_edges, written once, and is written
+        # below. The old "child:<parent>" form forced every reader to parse a
+        # string to recover a relationship - and it drifted from the other two
+        # places that recorded the same thing.
+        purpose = CHILD_PURPOSE_TAG
 
         raw_slug = f"{parent_slug}-child-{str(session_id)[-6:]}"
         slug = store.sanitize_slug(raw_slug)
@@ -174,19 +186,22 @@ def ensure_child_workspace(session_id: str, parent_state: dict[str, Any], *, tit
             "repo": repo,
             "slug": bound_slug,
             "path": bound_path,
-            "inherited_from": parent_session_id,
-            # WHY BOTH keys: ``parent_session_id`` is the explicit
-            # "who dispatched me" field, and it is what the gate reads back
-            # to resolve this child's parent after a gateway restart (the
-            # ``child_runs`` row is written by the host's subagent_start
-            # hook, which does not re-fire for a resumed child).
-            # ``inherited_from`` is kept for the existing readers.
-            "parent_session_id": parent_session_id,
+            # NO lineage here. The parent is in session_edges, which survives a
+            # gateway restart and does not depend on a hook re-firing for a
+            # resumed child - the exact reason these two keys were once needed.
             "purpose": purpose,
         }
         if title:
             state["title"] = title
         store.write_state(session_id, state)
+
+        # The single writer of the edge, same call the spawn hook makes:
+        # set-once, so whichever of the two runs first wins and the second is
+        # a no-op.
+        try:
+            db.set_parent_edge(session_id, parent_session_id)
+        except Exception:
+            logger.warning("could not record the parent edge for %s", session_id, exc_info=True)
 
         return {
             "ok": True,

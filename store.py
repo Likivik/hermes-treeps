@@ -464,6 +464,8 @@ _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 # childspace.py binds them at import time; if the gc policy owned them, that
 # import would run through this module's lazy re-exports and deadlock.
 CHILD_PURPOSE_PREFIX = "child:"
+# The tag written by NEW child workspaces: a type marker with no data in it.
+CHILD_PURPOSE_TAG = "child"
 CHILD_TTL_DAYS = 14
 
 
