@@ -8,11 +8,10 @@ from __future__ import annotations
 
 import logging
 import os
-import time
 from pathlib import Path
 from typing import Any
 
-from . import capacity, childspace, hostapi, store
+from . import capacity, childspace, db, hostapi, store
 from . import telegram_picker as picker
 
 logger = logging.getLogger(__name__)
@@ -566,13 +565,14 @@ def _on_pre_tool_call(tool_name: str = "", session_id: str = "", **kw: Any) -> d
                     k: v for k, v in parent_state.items()
                     if k not in {"session_id", "inherited_from", "inherited_at", "parent_session_id"}
                 }
-                inherited["inherited_from"] = parent
-                # The explicit parent link, so the NEXT gated call of this
-                # child (or of a re-dispatched one) can resolve its parent
-                # from its own row instead of from any shared/global state.
-                inherited["parent_session_id"] = parent
-                inherited["inherited_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
                 store.write_state(sid, inherited)
+                # The relationship goes to the edge, not into the record: a
+                # copied record is a snapshot and would keep saying "child" of
+                # whoever it was copied from even after a re-dispatch.
+                try:
+                    db.set_parent_edge(sid, parent)
+                except Exception:
+                    logger.warning("gate: could not record the parent edge for %s", sid, exc_info=True)
             logger.info("gate: delegated child %s inherits binding of %s", sid, parent)
             return None
         # The state is resolved ONCE here and reused by every branch below.

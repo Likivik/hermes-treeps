@@ -59,7 +59,10 @@ def test_child_workspace_is_created_once_and_is_idempotent(fake_repo):
     assert again["slug"] == out["slug"], (again, out)
     # Exactly one workspace was created.
     records = STORE.list_workspaces()
-    child_records = [r for r in records if str((r.get("record") or {}).get("purpose") or "").startswith("child:")]
+    child_records = [
+        r for r in records
+        if str((r.get("record") or {}).get("purpose") or "").startswith(("child:", "child"))
+    ]
     assert len(child_records) == 1, records
 
 
@@ -119,16 +122,19 @@ def test_created_state_carries_inherited_from_and_the_purpose_marker(fake_repo):
     assert state["mode"] == "repo", state
     assert state["repo"] == "repo", state
     assert state["slug"] == "parent-tree-child-abcdef", state
-    assert state["inherited_from"] == "parent-session-1", state
+    # The record no longer carries lineage: the parent lives in session_edges.
+    assert "inherited_from" not in state, state
+    assert "parent_session_id" not in state, state
+    assert CHILDSPACE.db.parent_of("child-session-abcdef") == "parent-session-1"
 
     rec = STORE.read_record(Path(out["path"]))
     assert rec is not None, out
-    assert rec["purpose"] == "child:parent-session-1", rec
+    assert rec["purpose"] == "child", "the label is a tag now, not a parent carrier"
     assert CHILDSPACE.is_child_workspace(rec) is True, rec
     assert "child-session-abcdef" in rec["sessions"], rec
 
 
-def test_is_child_workspace_true_only_for_the_marker():
+def test_is_child_workspace_accepts_the_tag_and_the_legacy_form():
     assert CHILDSPACE.is_child_workspace({"purpose": "child:abc123"}) is True
     assert CHILDSPACE.is_child_workspace({"purpose": "child:"}) is True
     assert CHILDSPACE.is_child_workspace({"purpose": ""}) is False
