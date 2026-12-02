@@ -116,3 +116,24 @@ def test_the_fill_writes_the_edge_table_and_is_idempotent():
     assert first["applied"] >= 1
     assert DB.parent_of("fill2") == "p-fill"
     assert DB.fill_parent_edges(apply=True)["candidates"] == 0
+
+
+def test_the_edge_table_exists_in_an_already_migrated_database(tmp_path, monkeypatch):
+    """V5_TABLES only runs when the schema version changes. A table added later
+    must reach an install that already migrated - that is LATE_TABLES."""
+    import importlib
+    import sqlite3
+
+    db = importlib.import_module("hermes_treeps.db")
+    path = tmp_path / "old.db"
+    # A database that already carries the current version and the old tables.
+    conn = sqlite3.connect(path)
+    conn.executescript(db.SCHEMA)
+    conn.execute(f"PRAGMA user_version={db.SCHEMA_VERSION}")
+    conn.execute("DROP TABLE IF EXISTS session_edges")
+    conn.commit()
+    conn.close()
+
+    fresh = db.connect_to(path if isinstance(path, str) else str(path))
+    names = {r[0] for r in fresh.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "session_edges" in names, "a migrated database must still gain the edge table"
