@@ -83,25 +83,213 @@ def _run_raw(cmd: list[str], cwd: Path | None = None, timeout: int = 60) -> subp
 # ── workspace lifecycle ──────────────────────────────────────────────────────
 
 
+# ── the base revision ────────────────────────────────────────────────────────
+#
+# WHY this is explicit: ``jj workspace add`` with no ``--revision`` bases the
+# new working copy on the shared checkout's ``@-`` - whatever a human happened
+# to be standing on, possibly weeks old, possibly carrying a commit that breaks
+# creation. A new workspace must start from a named point or refuse.
+
+TRUNK_FALLBACK = "main"
+
+
+def trunk_bookmark() -> str:
+    """The branch a new workspace forks from, unless the caller says otherwise."""
+    try:
+        from . import settings as _settings
+
+        return str(_settings.settings().get("trunk_bookmark") or TRUNK_FALLBACK)
+    except Exception:
+        # Not silent: a repo whose trunk is master would otherwise fail later
+        # with "revision main@origin doesn't exist" instead of "settings broke".
+        logger.warning("could not read trunk_bookmark from settings; using %r", TRUNK_FALLBACK, exc_info=True)
+        return TRUNK_FALLBACK
+
+
+def default_revision(repo: Path, kind: str) -> str:
+    """``main@origin`` for jj, ``origin/main`` for git."""
+    name = trunk_bookmark()
+    return f"{name}@origin" if kind == JJS else f"origin/{name}"
+
+
+def _fetch(repo: Path, kind: str) -> str | None:
+    """Best-effort fetch. Returns a warning string on failure, None on success.
+
+    WHY best-effort: an offline machine must still be able to open a workspace
+    from a commit it already has. WHY the warning is returned and not swallowed:
+    a stale base is exactly the bug this function exists to prevent, so the
+    caller has to be able to say "fetched nothing" out loud.
+    """
+    cmd = ["jj", "git", "fetch"] if kind == JJS else ["git", "-C", str(repo), "fetch", "--prune"]
+    proc = _run_raw(cmd if kind == JJS else cmd, cwd=repo if kind == JJS else None, timeout=120)
+    if proc.returncode != 0:
+        return (proc.stderr or proc.stdout or "fetch failed").strip()[:200]
+    return None
+
+
+def working_copy_commit(ws: Path) -> str | None:
+    """The commit a checkout is standing on, or None when it cannot be read.
+
+    Used to give a CHILD workspace its parent's base: a child exists to diverge
+    from what the parent has, not from upstream trunk.
+    """
+    try:
+        if detect(ws) == JJS:
+            proc = _run_raw(["jj", "log", "-r", "@", "--no-graph", "-T", "commit_id"], cwd=ws, timeout=60)
+        else:
+            proc = _run_raw(["git", "-C", str(ws), "rev-parse", "HEAD"], timeout=60)
+        out = (proc.stdout or "").strip().splitlines()
+        return out[0].strip() if proc.returncode == 0 and out else None
+    except Exception:
+        return None
+
+
+def _jj_workspaces(repo: Path) -> dict[str, str]:
+    """name -> path, as jj sees them right now."""
+    out: dict[str, str] = {}
+    proc = _run_raw(["jj", "-R", str(repo), "workspace", "list"], timeout=60)
+    for line in (proc.stdout or "").splitlines():
+        if ":" not in line:
+            continue
+        name, rest = line.split(":", 1)
+        name = name.split(" ")[0].strip()
+        path = rest.strip().split(" ")[0]
+        if name:
+            out[name] = path
+    return out
+
+
+def _git_branches(repo: Path) -> set[str]:
+    proc = _run_raw(["git", "-C", str(repo), "for-each-ref", "--format=%(refname:short)", "refs/heads"], timeout=60)
+    return {ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()}
+
+
+def _remove_path(dest: Path) -> str:
+    """Remove whatever is at ``dest`` - a directory, a file, or nothing."""
+    import shutil
+
+    if not dest.exists() and not dest.is_symlink():
+        return "nothing to remove"
+    try:
+        if dest.is_dir() and not dest.is_symlink():
+            shutil.rmtree(dest)
+        else:
+            dest.unlink()
+        return "dest removed"
+    except Exception as exc:
+        logger.warning("could not remove %s: %s", dest, exc)
+        return f"dest removal FAILED ({exc})"
+
+
+def _rollback_add(
+    repo: Path,
+    dest: Path,
+    slug: str,
+    kind: str,
+    *,
+    workspaces_before: dict[str, str] | None = None,
+    branches_before: set[str] | None = None,
+    dest_existed_before: bool = False,
+) -> list[str]:
+    """Undo a half-finished add - and ONLY the parts this call created.
+
+    WHY every step is attempted even after one fails: the machine must end up
+    able to create the SAME slug again.
+
+    WHY the "before" snapshots exist: ``jj workspace forget <slug>`` matches an
+    EXACT name, so a failed add whose slug happens to equal a live workspace
+    name (``default`` is the obvious one) would unregister that workspace and
+    jj would re-create its working copy under a new commit id. The add must
+    only be able to remove what the add itself added. A slug that collided with
+    an existing workspace therefore rolls back to "nothing to undo", which is
+    the truth.
+
+    Order matters: the directory goes first, THEN ``git worktree prune`` -
+    prune only drops registrations whose directory is already gone.
+    """
+    undone: list[str] = []
+
+    if kind == JJS:
+        before = workspaces_before or {}
+        now = _jj_workspaces(repo)
+        created = slug in now and slug not in before
+        if created:
+            proc = _run_raw(["jj", "-R", str(repo), "workspace", "forget", slug], timeout=60)
+            undone.append("jj workspace forget" if proc.returncode == 0 else "jj workspace forget FAILED")
+        else:
+            undone.append("no jj workspace to forget")
+
+    # The directory is ours to remove only if it was not there before: a failed
+    # add can otherwise delete a file or tree the user put at that path.
+    undone.append(
+        "destination existed before the add - left alone" if dest_existed_before else _remove_path(dest)
+    )
+
+    if kind == GIT or (repo / ".git").exists():
+        proc = _run_raw(["git", "-C", str(repo), "worktree", "prune"], timeout=60)
+        undone.append("git worktree prune" if proc.returncode == 0 else "git worktree prune FAILED")
+        # A failed `git worktree add -b <slug>` creates the branch BEFORE it
+        # discovers it cannot make the directory, and prune does not touch
+        # branches - so without this the slug stays unusable forever.
+        if branches_before is not None and slug not in branches_before and slug in _git_branches(repo):
+            proc = _run_raw(["git", "-C", str(repo), "branch", "-D", slug], timeout=60)
+            undone.append("branch deleted" if proc.returncode == 0 else "branch delete FAILED")
+
+    return undone
+
+
 def create_workspace(
     repo: Path,
     dest: Path,
     slug: str,
     vcs: str = "auto",
     runner: Any = None,
+    revision: str | None = None,
+    fetch: bool = True,
 ) -> str:
     """Create a workspace of ``dest`` for ``repo``. Returns the VCS used.
 
-    ``runner`` is the command runner to use (default: this module's). The
-    caller passes its own so the plugin's own ``store.run`` stays the single
-    subprocess seam - that is what the tests patch.
+    ``revision`` is the commit the new working copy starts from. ``None`` means
+    "the trunk bookmark, freshly fetched" - never the shared checkout's ``@-``.
+
+    ``runner`` is the command runner to use (default: this module's). The caller
+    passes its own so the plugin's own ``store.run`` stays the single subprocess
+    seam - that is what the tests patch.
+
+    On any failure the add is rolled back: no directory, no git worktree entry,
+    no jj workspace record. The exception is raised after the rollback, with
+    what was undone in the message.
     """
     kind = resolve(repo, vcs)
     do = runner or run
-    if kind == JJS:
-        do(["jj", "workspace", "add", str(dest), "--name", slug], cwd=repo)
-    else:
-        do(["git", "worktree", "add", str(dest), "-b", slug], cwd=repo)
+
+    warning = _fetch(repo, kind) if fetch else None
+    if warning:
+        logger.warning("workspace create: fetch failed in %s (%s); using local refs", repo, warning)
+
+    base = revision or default_revision(repo, kind)
+
+    # What exists BEFORE the add is the only evidence of what the add created.
+    workspaces_before = _jj_workspaces(repo) if kind == JJS else {}
+    branches_before = None if kind == JJS else _git_branches(repo)
+    dest_existed_before = dest.exists() or dest.is_symlink()
+
+    try:
+        if kind == JJS:
+            do(["jj", "workspace", "add", str(dest), "--name", slug, "--revision", base], cwd=repo)
+        else:
+            do(["git", "worktree", "add", str(dest), "-b", slug, base], cwd=repo)
+    except Exception as exc:
+        undone = _rollback_add(
+            repo, dest, slug, kind,
+            workspaces_before=workspaces_before, branches_before=branches_before,
+            dest_existed_before=dest_existed_before,
+        )
+        raise WorkspaceError(
+            f"workspace add from {base} failed in {repo}: {exc} "
+            f"[rolled back: {', '.join(undone) or 'nothing to undo'}]"
+        ) from exc
+
     return kind
 
 
