@@ -73,3 +73,46 @@ def test_the_start_hook_is_the_writer():
     )
     assert DB.parent_of("hooked-child") == "hooked-parent"
     assert DB.is_child_session("hooked-child") is True
+
+
+def test_the_edge_survives_the_real_ordering_hook_before_binding():
+    """subagent_start fires BEFORE the child has a binding. The edge must not care."""
+    DB.set_parent_edge("early-child", "early-parent")
+    assert DB.set_parent_edge("early-child", "early-parent") is False, "set-once"
+    assert DB.parent_of("early-child") == "early-parent"
+    _bind("early-child")  # the binding appears later, with no lineage markers
+    assert DB.parent_of("early-child") == "early-parent", "binding write must not erase the edge"
+
+
+def test_write_binding_cannot_drop_the_edge():
+    _bind("kept", parent_session_id="ignored-payload-parent")
+    DB.set_parent_edge("kept", "real-parent")
+    _bind("kept", parent_session_id="ignored-payload-parent")
+    assert DB.parent_of("kept") == "real-parent"
+
+
+def test_conflicting_markers_resolve_by_the_documented_order():
+    """edge > column > child_runs > inherited_from > purpose."""
+    _bind("conf", purpose="child:p-purpose", inherited_from="p-inherit")
+    DB.write_child_run("conf", "p-run")
+    assert DB.parent_of("conf") == "p-run", "the run ledger beats inherited_from and purpose"
+    DB.set_parent_edge("conf", "p-edge")
+    assert DB.parent_of("conf") == "p-edge", "the edge beats everything"
+
+
+def test_map_and_parent_of_never_disagree():
+    _bind("m1", purpose="child:p1")
+    _bind("m2", inherited_from="p2")
+    DB.write_child_run("m3", "p3")
+    DB.set_parent_edge("m4", "p4")
+    m = DB.child_session_map()
+    for sid in ("m1", "m2", "m3", "m4"):
+        assert m.get(sid) == DB.parent_of(sid), f"{sid}: map and parent_of disagree"
+
+
+def test_the_fill_writes_the_edge_table_and_is_idempotent():
+    _bind("fill2", purpose="child:p-fill")
+    first = DB.fill_parent_edges(apply=True)
+    assert first["applied"] >= 1
+    assert DB.parent_of("fill2") == "p-fill"
+    assert DB.fill_parent_edges(apply=True)["candidates"] == 0

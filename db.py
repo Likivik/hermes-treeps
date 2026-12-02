@@ -245,6 +245,21 @@ CREATE TABLE IF NOT EXISTS child_capacity (
 );
 CREATE INDEX IF NOT EXISTS child_capacity_open_idx
     ON child_capacity(ended_at);
+
+-- The lineage edge, in its own table.
+--
+-- WHY not a column on bindings: subagent_start fires BEFORE the child's
+-- workspace (and therefore its binding) exists, so a column on a row that is
+-- not there yet silently drops the edge. The edge is a fact about a session,
+-- not a property of a workspace record, and it must be writable before the
+-- record is.
+CREATE TABLE IF NOT EXISTS session_edges (
+    child_session_id  TEXT PRIMARY KEY,
+    parent_session_id TEXT NOT NULL,
+    created_at        TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS session_edges_parent_idx
+    ON session_edges(parent_session_id);
 """"""
 CREATE TABLE IF NOT EXISTS workspaces (
     repo        TEXT NOT NULL,
@@ -467,9 +482,13 @@ V5_COLUMNS = (
 
 # The keys of a session record that get their own column. Everything else a
 # caller stored (e.g. ``not_a_repo``) rides along in ``extra``.
+# NOTE: parent_session_id is deliberately NOT here. The edge lives in
+# session_edges, and listing a column that write_binding's INSERT does not name
+# made the key vanish from both the column AND extra - the bug that left every
+# post-restart child with no edge.
 BINDING_COLUMNS = (
     "mode", "repo", "slug", "path", "title",
-    "inherited_from", "inherited_at", "parent_session_id", "session_ended_at",
+    "inherited_from", "inherited_at", "session_ended_at",
 )
 
 # The keys of a workspace record that get their own column.
@@ -1107,53 +1126,80 @@ def set_parent_edge(child_session_id: str, parent_session_id: str) -> bool:
 
     Set-once: the first writer wins, so a re-dispatch or a second hook firing
     cannot rewrite history. Returns True only when this call created the edge.
-    A child with no binding yet is not an error - the edge is written when the
-    binding appears, and write_binding persists the same column.
+
+    Works with no binding and no workspace record: subagent_start fires before
+    the child has either, which is exactly why the edge lives in its own table
+    instead of a column on bindings.
     """
     if not child_session_id or not parent_session_id or child_session_id == parent_session_id:
         return False
     with transaction() as conn:
         cur = conn.execute(
-            "UPDATE bindings SET parent_session_id = ?"
-            " WHERE session_id = ? AND COALESCE(parent_session_id, '') = ''",
-            (parent_session_id, child_session_id),
+            "INSERT INTO session_edges(child_session_id, parent_session_id, created_at)"
+            " VALUES(?,?,?) ON CONFLICT(child_session_id) DO NOTHING",
+            (child_session_id, parent_session_id, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
         )
         return (cur.rowcount or 0) > 0
 
 
-def parent_of(session_id: str) -> str:
-    """The session that spawned ``session_id``, or '' when it has none.
+# ONE precedence, used by every reader below. It used to differ between
+# parent_of() and child_session_map(), which meant the fill could bake in a
+# different answer than the one a reader computed. Keep this order only.
+#   1. session_edges          - the edge, written at subagent_start
+#   2. bindings.parent_session_id - rows filled before the table existed
+#   3. child_runs             - the delegation ledger
+#   4. bindings.inherited_from - handover
+#   5. payload purpose "child:<parent>" - the workspace label
 
-    Order: the edge, then the three legacy markers, most specific first. A
-    session that IS a parent is never returned as a child of its own child.
+def _parent_lookup(conn: sqlite3.Connection) -> dict[str, str]:
+    """Every known child -> parent, resolved in the documented order."""
+    out: dict[str, str] = {}
+
+    def put(child: str, parent: str, *, overwrite: bool) -> None:
+        child, parent = str(child or ""), str(parent or "")
+        if not child or not parent:
+            return
+        if overwrite or child not in out:
+            out[child] = parent
+
+    # 5 first, then 4, 3, 2, 1 - so the strongest source lands last and wins.
+    for sid, payload in conn.execute("SELECT session_id, payload FROM bindings").fetchall():
+        try:
+            raw = str((json.loads(payload or "{}") or {}).get("purpose") or "")
+        except Exception:
+            raw = ""
+        if raw.startswith("child:"):
+            put(sid, raw.split(":", 1)[1], overwrite=True)
+    for sid, inherited in conn.execute(
+        "SELECT session_id, inherited_from FROM bindings WHERE COALESCE(inherited_from,'') <> ''"
+    ).fetchall():
+        put(sid, inherited, overwrite=True)
+    for child, parent in conn.execute("SELECT child_session_id, parent_session_id FROM child_runs").fetchall():
+        put(child, parent, overwrite=True)
+    for sid, parent in conn.execute(
+        "SELECT session_id, parent_session_id FROM bindings WHERE COALESCE(parent_session_id,'') <> ''"
+    ).fetchall():
+        put(sid, parent, overwrite=True)
+    for child, parent in conn.execute("SELECT child_session_id, parent_session_id FROM session_edges").fetchall():
+        put(child, parent, overwrite=True)
+    return out
+
+
+def parent_of(session_id: str) -> str:
+    """The session that spawned ``session_id``, or '' when nothing did.
+
+    Reads the edge table first (see _parent_lookup for the full order). It
+    answers a relationship question only - never "is this tree reclaimable".
     """
     if not session_id:
         return ""
     with transaction() as conn:
         row = conn.execute(
-            "SELECT parent_session_id, inherited_from, payload FROM bindings WHERE session_id = ?",
-            (session_id,),
+            "SELECT parent_session_id FROM session_edges WHERE child_session_id = ?", (session_id,)
         ).fetchone()
-        run = conn.execute(
-            "SELECT parent_session_id FROM child_runs WHERE child_session_id = ?", (session_id,)
-        ).fetchone()
-    edge = ""
-    inherited = ""
-    purpose = ""
-    if row:
-        edge = str(row[0] or "")
-        inherited = str(row[1] or "")
-        try:
-            import json as _json
-
-            purpose = str((_json.loads(row[2] or "{}") or {}).get("purpose") or "")
-        except Exception:
-            purpose = ""
-    if purpose.startswith("child:"):
-        purpose = purpose.split(":", 1)[1]
-    else:
-        purpose = ""
-    return edge or inherited or (str(run[0]) if run and run[0] else "") or purpose
+        if row and row[0]:
+            return str(row[0])
+        return _parent_lookup(conn).get(session_id, "")
 
 
 def is_child_session(session_id: str) -> bool:
@@ -1163,41 +1209,27 @@ def is_child_session(session_id: str) -> bool:
 
 def child_session_map() -> dict[str, str]:
     """Every child session this install knows, mapped to its parent."""
-    out: dict[str, str] = {}
     with transaction() as conn:
-        for sid, parent, inherited, payload in conn.execute(
-            "SELECT session_id, parent_session_id, inherited_from, payload FROM bindings"
-        ).fetchall():
-            p = str(parent or "") or str(inherited or "")
-            if not p:
-                try:
-                    import json as _json
-
-                    raw = str((_json.loads(payload or "{}") or {}).get("purpose") or "")
-                    p = raw.split(":", 1)[1] if raw.startswith("child:") else ""
-                except Exception:
-                    p = ""
-            if p:
-                out[sid] = p
-        for child, parent in conn.execute(
-            "SELECT child_session_id, parent_session_id FROM child_runs"
-        ).fetchall():
-            if parent:
-                out.setdefault(str(child), str(parent))
-    return out
+        return _parent_lookup(conn)
 
 
 def fill_parent_edges(apply: bool = False) -> dict[str, int]:
-    """One-time: copy the legacy markers into the edge for surviving rows."""
-    found = {(sid, p) for sid, p in child_session_map().items()}
+    """Copy the legacy markers into the edge table, once.
+
+    Idempotent: rows that already have an edge are not candidates, and the
+    insert is ON CONFLICT DO NOTHING, so a second run reports 0.
+    """
     with transaction() as conn:
-        rows = conn.execute(
-            "SELECT session_id, parent_session_id FROM bindings WHERE COALESCE(parent_session_id, '') = ''"
-        ).fetchall()
-        todo = [(sid, p) for sid, p in found if sid in {r[0] for r in rows}]
+        known = _parent_lookup(conn)
+        have = {r[0] for r in conn.execute("SELECT child_session_id FROM session_edges").fetchall()}
+        todo = [(c, p) for c, p in known.items() if c not in have]
         if apply:
-            for sid, p in todo:
-                conn.execute("UPDATE bindings SET parent_session_id = ? WHERE session_id = ?", (p, sid))
+            for child, parent in todo:
+                conn.execute(
+                    "INSERT INTO session_edges(child_session_id, parent_session_id, created_at)"
+                    " VALUES(?,?,?) ON CONFLICT(child_session_id) DO NOTHING",
+                    (child, parent, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+                )
     return {"candidates": len(todo), "applied": len(todo) if apply else 0}
 
 
