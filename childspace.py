@@ -29,7 +29,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from . import db, store
+from . import db, store, vcs
 from .errors import WorkspaceError
 
 CHILD_PURPOSE_PREFIX = store.CHILD_PURPOSE_PREFIX
@@ -162,7 +162,16 @@ def ensure_child_workspace(session_id: str, parent_state: dict[str, Any], *, tit
             if not candidate:
                 continue
             try:
-                record = store.create(repo, candidate, purpose=purpose)
+                # A child diverges from its PARENT, not from trunk: pass the
+                # parent's working-copy commit as the base. When it cannot be
+                # read, the default (trunk) applies.
+                parent_path = Path(str(parent_state.get("path") or "") or ".")
+                record = store.create(
+                    repo,
+                    candidate,
+                    purpose=purpose,
+                    revision=vcs.working_copy_commit(parent_path),
+                )
                 break
             except WorkspaceError as exc:
                 last_error = str(exc)

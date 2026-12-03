@@ -301,7 +301,7 @@ def sanitize_slug(slug: str) -> str:
     return out
 
 
-def create(repo_name: str, slug: str, purpose: str = "") -> dict[str, Any]:
+def create(repo_name: str, slug: str, purpose: str = "", revision: str | None = None) -> dict[str, Any]:
     """Create the workspace and its record together: neither exists without the other."""
     slug = sanitize_slug(slug)
     if not _SLUG_RE.match(slug):
@@ -313,7 +313,12 @@ def create(repo_name: str, slug: str, purpose: str = "") -> dict[str, Any]:
         raise WorkspaceError(f"{dest} already exists")
     dest.parent.mkdir(parents=True, exist_ok=True)
 
-    kind = _vcs.create_workspace(repo, dest, slug, vcs=settings()["vcs"], runner=run)
+    # revision=None means "the trunk bookmark, freshly fetched" - never the
+    # shared checkout's current parent, which is what a bare `jj workspace add`
+    # silently used to do.
+    kind = _vcs.create_workspace(
+        repo, dest, slug, vcs=settings()["vcs"], runner=run, revision=revision
+    )
     # The workspace directory and its record are created TOGETHER: neither
     # exists without the other. jj/git create the directory themselves, but
     # a runner that does not (or a checkout that was removed underneath us)
