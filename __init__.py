@@ -21,7 +21,7 @@ import logging
 import time
 from typing import Any, Mapping
 
-from . import capacity, childreport, db, delegation_backend, prepare, store
+from . import capacity, childreport, db, delegation_backend, prepare, refresh, store
 from . import contract as contract
 from . import telegram_picker as picker
 from .cli import _cli, _register_cli
@@ -63,6 +63,21 @@ def _on_session_start(session_id: str = "", **kw: Any) -> None:
         sid = session_id or _session_id(kw)
         picker.note_session_id(sid)
         detail = store.resolve_detail(sid)
+        # Refresh the shared checkout of the repo this session works in - once
+        # per session, only when it is behind and nobody's work sits under it
+        # (see refresh.py). Placed before the "bound" early-return so a resumed
+        # session gets it too.
+        #
+        # detail is {state, record, path, reason}: the repo lives in
+        # detail["record"]["repo"], NOT at the top level, and state == "bound"
+        # also covers chatting, so gate on the record's mode.
+        try:
+            record = detail.get("record") or {}
+            if record.get("mode") == "repo" and record.get("repo"):
+                refresh.refresh(store.find_repo(str(record["repo"])), session_id=sid)
+        except Exception:
+            logger.debug("checkout refresh skipped for %s", sid, exc_info=True)
+
         if detail["state"] == "bound":
             # Resumed session: re-pin (a chatting session has no path, and
             # pinning "" would look like a workspace).
