@@ -264,3 +264,20 @@ def test_an_unborn_default_branch_is_advanced_to_trunk(tmp_path):
                    check=True, capture_output=True)
     out = REFRESH.refresh(repo, apply=True, now=0.0)
     assert out["action"] == "advanced", out
+
+
+def test_the_behind_display_always_has_a_left_hand_side(tmp_path):
+    """The CLI prints position: parent can be empty (null @-), position cannot."""
+    origin = _remote_with_one_commit(tmp_path)
+    repo = tmp_path / "display"
+    subprocess.run(["jj", "git", "clone", "--colocate", str(origin), str(repo)],
+                   check=True, capture_output=True)
+    _push_more(origin, tmp_path)
+
+    clean = REFRESH.status(repo)
+    assert clean["behind"] is True and clean["position"], clean
+
+    (repo / "wip.txt").write_text("edits")
+    dirty = REFRESH.status(repo)
+    assert dirty["position"], "a non-empty @ must still report a position"
+    assert dirty["position"] != dirty["parent"], "with edits the position is @ itself"
