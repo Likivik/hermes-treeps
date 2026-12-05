@@ -49,6 +49,7 @@ SETTINGS_KEYS: tuple[str, ...] = (
     "repo_sources",
     "vcs",
     "trunk_bookmark",
+    "checkout_sync_interval_seconds",
     "extra_bin_dirs",
     "picker_enabled",
     "allowed_user_ids",
@@ -99,6 +100,9 @@ DEFAULTS: dict[str, Any] = {
     # The branch a new workspace forks from. A repo whose trunk is master or
     # develop sets this; nothing else in the plugin needs to know the name.
     "trunk_bookmark": "main",
+    # At most one shared-checkout check per repo per interval. 0 disables this
+    # gate; the per-session marker still applies.
+    "checkout_sync_interval_seconds": 600,
     "extra_bin_dirs": ["/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin"],
     "picker_enabled": True,
     "allowed_user_ids": [],
@@ -404,6 +408,13 @@ def _validate(values: dict[str, Any]) -> dict[str, Any]:
             raise SettingsError(
                 "hermes-treeps settings.prepare_files: every entry must be a non-empty path"
             )
+
+    interval = out.get("checkout_sync_interval_seconds")
+    if not isinstance(interval, int) or isinstance(interval, bool) or interval < 0:
+        raise SettingsError(
+            "hermes-treeps settings.checkout_sync_interval_seconds: must be an integer number of "
+            "seconds (0 disables the interval gate)"
+        )
 
     timeout = out.get("prepare_timeout_seconds")
     if isinstance(timeout, bool) or not isinstance(timeout, int):

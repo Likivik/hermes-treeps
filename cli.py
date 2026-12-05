@@ -43,6 +43,13 @@ def _register_cli(subparser) -> None:
 
     sub.add_parser("reconcile", help="report DB/disk/host drift (never deletes anything)")
 
+    p_sync = sub.add_parser(
+        "sync",
+        help="is a repo's shared checkout behind its remote trunk? (--apply: fetch and advance)",
+    )
+    p_sync.add_argument("repo", nargs="?", help="repo name; default: every repo with a checkout")
+    p_sync.add_argument("--apply", action="store_true", help="fetch and advance when it is safe")
+
     p_forget = sub.add_parser(
         "forget",
         help="targeted removal of a stale workspace record; refuses live sessions and unforced trees",
@@ -267,6 +274,42 @@ def _cli(args) -> int:
             return 0
         if action == "forget":
             return _cli_ws_forget(args)
+        if action == "sync":
+            from . import refresh
+
+            names = [args.repo] if getattr(args, "repo", None) else [
+                p.name
+                for base in store.repo_roots()
+                if Path(base).is_dir()
+                for p in sorted(Path(base).iterdir())
+                if (p / ".jj").exists() or (p / ".git").exists()
+            ]
+            for name in names:
+                try:
+                    repo = store.find_repo(name)
+                except store.WorkspaceError as exc:
+                    print(f"{name}: {exc}")
+                    continue
+                out = refresh.refresh(repo, apply=True, force=True) if getattr(args, "apply", False) else refresh.status(repo)
+                if out.get("remote_status") == "unknown":
+                    # Never print up-to-date for a probe that could not see the
+                    # remote: a repo whose trunk is named master would look
+                    # current forever.
+                    label = "unknown"
+                elif out.get("action"):
+                    label = out["action"]
+                elif out.get("behind"):
+                    label = "behind"
+                else:
+                    label = "up-to-date"
+                detail = ""
+                if label in ("skipped", "unknown"):
+                    detail = f" ({out.get('reason', '')})"
+                elif out.get("behind"):
+                    detail = f" {out['parent'][:8]} -> {out['remote'][:8]}"
+                print(f"{name}: {label}{detail}")
+            return 0
+
         if action == "reconcile":
             from . import reconcile
 

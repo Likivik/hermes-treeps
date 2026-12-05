@@ -74,6 +74,13 @@ config_schema:
     type: list
     default: [local, github, forgejo]
     description: Which remote catalogues the picker consults (local, github, forgejo).
+  checkout_sync_interval_seconds:
+    type: int
+    default: 600
+    description: >-
+      At most one check of a repo's shared checkout per interval, across all
+      sessions. 0 disables the interval and leaves only the once-per-session
+      marker. Each check is one `git ls-remote` (~2 s over SSH).
   trunk_bookmark:
     type: str
     default: main
