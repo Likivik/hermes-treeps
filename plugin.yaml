@@ -74,6 +74,14 @@ config_schema:
     type: list
     default: [local, github, forgejo]
     description: Which remote catalogues the picker consults (local, github, forgejo).
+  trunk_bookmark:
+    type: str
+    default: main
+    description: >-
+      The branch a new workspace forks from. Set it for a repo whose trunk is
+      named master, develop or anything else. A workspace never inherits the
+      shared checkout's current parent - that is what silently produced
+      workspaces based on a weeks-old commit.
   vcs:
     type: str
     default: auto

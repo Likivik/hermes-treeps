@@ -8,6 +8,8 @@ on disk is REFUSED rather than half-applied.
 
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 from plugin_loader import VCS
 
@@ -15,16 +17,29 @@ WorkspaceError = VCS.WorkspaceError
 
 
 def _plain_repo(tmp_path, name="plain"):
-    """A directory that is not a jj repo."""
+    """A real git repo (git, not jj) with one commit.
+
+    WHY a commit: create_workspace verifies the base revision exists, so an
+    empty directory cannot answer for HEAD.
+    """
     d = tmp_path / name
-    d.mkdir()
+    d.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(d)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(d), "-c", "user.email=t@t", "-c", "user.name=t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True, capture_output=True)
     return d
 
 
 def _jj_repo(tmp_path, name="jjrepo"):
-    """A directory that looks like a jj repo (a .jj directory is enough)."""
+    """A REAL jj repo.
+
+    WHY real and not just a .jj directory: create_workspace now verifies the
+    base revision exists before adding a workspace, and a fake .jj cannot
+    answer that question.
+    """
     d = tmp_path / name
-    (d / ".jj").mkdir(parents=True)
+    d.mkdir(parents=True)
+    subprocess.run(["jj", "git", "init", "--colocate", str(d)], check=True, capture_output=True)
     return d
 
 
@@ -102,7 +117,7 @@ def test_create_workspace_uses_jj_for_a_jj_repo(tmp_path):
     repo = _jj_repo(tmp_path)
     calls = []
     kind = VCS.create_workspace(
-        repo, tmp_path / "ws", "ws", vcs="auto",
+        repo, tmp_path / "ws", "ws", vcs="auto", revision="@", fetch=False,
         runner=lambda cmd, cwd=None: calls.append((list(cmd), cwd)),
     )
     assert kind == VCS.JJS
@@ -116,7 +131,7 @@ def test_create_workspace_uses_git_for_a_plain_repo(tmp_path):
     repo = _plain_repo(tmp_path)
     calls = []
     kind = VCS.create_workspace(
-        repo, tmp_path / "ws", "ws", vcs="auto",
+        repo, tmp_path / "ws", "ws", vcs="auto", revision="HEAD", fetch=False,
         runner=lambda cmd, cwd=None: calls.append((list(cmd), cwd)),
     )
     assert kind == VCS.GIT
@@ -134,3 +149,125 @@ def test_create_workspace_refuses_a_contradicting_policy(tmp_path):
             runner=lambda cmd, cwd=None: calls.append((list(cmd), cwd)),
         )
     assert not calls, f"a command was run despite the refusal: {calls}"
+
+
+# ── the base revision, and undoing a failed add ─────────────────────────────
+
+def test_the_add_names_the_revision_explicitly(tmp_path):
+    """A jj add must never inherit the shared checkout's @-."""
+    repo = _jj_repo(tmp_path)
+    calls = []
+    VCS.create_workspace(
+        repo, tmp_path / "ws", "ws", vcs="auto", revision="@", fetch=False,
+        runner=lambda cmd, cwd=None: calls.append(list(cmd)),
+    )
+    assert "--revision" in calls[0], calls
+    assert calls[0][calls[0].index("--revision") + 1] == "@", calls
+
+
+def test_a_missing_revision_fails_loudly_and_cleans_up(tmp_path):
+    """The add itself refuses - and the failure is named, rolled back, not silent."""
+    repo = _jj_repo(tmp_path)
+    with pytest.raises(WorkspaceError) as exc:
+        VCS.create_workspace(
+            repo, tmp_path / "ws", "ws", vcs="auto", revision="no-such-branch@origin", fetch=False
+        )
+    msg = str(exc.value)
+    assert "no-such-branch@origin" in msg, msg
+    assert "rolled back" in msg, msg
+    assert not (tmp_path / "ws").exists()
+
+
+def test_a_failed_add_leaves_nothing_behind(tmp_path):
+    """No directory, no worktree entry, no jj workspace record."""
+    repo = _jj_repo(tmp_path)
+    dest = tmp_path / "ws"
+
+    def explode(cmd, cwd=None):
+        dest.mkdir(parents=True, exist_ok=True)  # the half-populated dir
+        (dest / "junk").write_text("half done")
+        raise WorkspaceError("simulated add failure")
+
+    with pytest.raises(WorkspaceError) as exc:
+        VCS.create_workspace(
+            repo, dest, "ws", vcs="auto", revision="@", fetch=False, runner=explode
+        )
+    assert "rolled back" in str(exc.value), exc.value
+    assert not dest.exists(), "the half-populated directory survived"
+    listing = subprocess.run(["jj", "--repository", str(repo), "workspace", "list"],
+                             capture_output=True, text=True).stdout
+    assert "ws:" not in listing, listing
+
+
+def test_the_git_path_forks_from_the_named_base(tmp_path):
+    repo = _plain_repo(tmp_path)
+    calls = []
+    VCS.create_workspace(
+        repo, tmp_path / "ws", "ws", vcs="auto", revision="HEAD", fetch=False,
+        runner=lambda cmd, cwd=None: calls.append(list(cmd)),
+    )
+    assert calls[0][-1] == "HEAD", calls
+
+
+def test_default_revision_is_the_trunk_bookmark(tmp_path):
+    assert VCS.default_revision(tmp_path, VCS.JJS) == "main@origin"
+    assert VCS.default_revision(tmp_path, VCS.GIT) == "origin/main"
+
+
+# ── the rollback may only remove what the add created ───────────────────────
+
+def test_a_failed_add_never_forgets_an_existing_workspace(tmp_path):
+    """The slug can collide with a live workspace name - `default` is the fatal one.
+
+    Reproduced before the fix: a failed add of slug `default` ran
+    `jj workspace forget default`, unregistering the shared checkout, and jj
+    re-created its working copy under a NEW commit id.
+    """
+    repo = _jj_repo(tmp_path)
+    before = subprocess.run(["jj", "--repository", str(repo), "workspace", "list"],
+                            capture_output=True, text=True).stdout
+    with pytest.raises(WorkspaceError):
+        VCS.create_workspace(repo, tmp_path / "ws", "default", vcs="auto",
+                             revision="no-such@origin", fetch=False)
+    after = subprocess.run(["jj", "--repository", str(repo), "workspace", "list"],
+                           capture_output=True, text=True).stdout
+    assert "default" in after, after
+    assert before.splitlines()[0].split(" ")[2] == after.splitlines()[0].split(" ")[2], (
+        "the shared workspace's working-copy commit changed"
+    )
+
+
+def test_the_slug_stays_usable_after_a_failed_add(tmp_path):
+    repo = _jj_repo(tmp_path)
+    dest = tmp_path / "ws"
+    with pytest.raises(WorkspaceError):
+        VCS.create_workspace(repo, dest, "reusable", vcs="auto",
+                             revision="no-such@origin", fetch=False)
+    calls = []
+    VCS.create_workspace(repo, dest, "reusable", vcs="auto", revision="@", fetch=False,
+                         runner=lambda cmd, cwd=None: calls.append(list(cmd)))
+    assert calls, "the slug could not be created again"
+
+
+def test_the_git_branch_is_deleted_when_the_add_failed(tmp_path):
+    """`git worktree add -b` creates the branch BEFORE it fails on a bad dest."""
+    repo = _plain_repo(tmp_path)
+    dest = tmp_path / "blocked"
+    dest.write_text("a file where the directory should go")  # makes the add fail
+
+    with pytest.raises(WorkspaceError):
+        VCS.create_workspace(repo, dest, "leaky", vcs="auto", revision="HEAD", fetch=False)
+
+    branches = subprocess.run(["git", "-C", str(repo), "branch", "--list"],
+                              capture_output=True, text=True).stdout
+    assert "leaky" not in branches, branches
+    assert dest.exists() and dest.is_file(), "rollback must not delete something it did not create"
+
+
+def test_a_file_at_the_destination_survives_the_rollback(tmp_path):
+    repo = _jj_repo(tmp_path)
+    dest = tmp_path / "file-not-dir"
+    dest.write_text("precious")
+    with pytest.raises(WorkspaceError):
+        VCS.create_workspace(repo, dest, "x", vcs="auto", revision="@", fetch=False)
+    assert dest.read_text() == "precious"

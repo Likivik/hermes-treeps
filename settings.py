@@ -48,6 +48,7 @@ SETTINGS_KEYS: tuple[str, ...] = (
     "clone_root",
     "repo_sources",
     "vcs",
+    "trunk_bookmark",
     "extra_bin_dirs",
     "picker_enabled",
     "allowed_user_ids",
@@ -95,6 +96,9 @@ DEFAULTS: dict[str, Any] = {
     "clone_root": "/Git/hermes",
     "repo_sources": ["local", "github", "forgejo"],
     "vcs": "auto",
+    # The branch a new workspace forks from. A repo whose trunk is master or
+    # develop sets this; nothing else in the plugin needs to know the name.
+    "trunk_bookmark": "main",
     "extra_bin_dirs": ["/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin"],
     "picker_enabled": True,
     "allowed_user_ids": [],

@@ -251,7 +251,7 @@ def test_a_child_slug_collision_gets_its_own_workspace(tmp_path, monkeypatch):
 
     created: list[str] = []
 
-    def _fake_create(repo_name, slug, purpose=""):
+    def _fake_create(repo_name, slug, purpose="", **kwargs):
         created.append(slug)
         if slug == "parent-ws-child-abc123":
             raise STORE.WorkspaceError(f"{slug} already exists")
@@ -305,7 +305,7 @@ def test_a_child_slug_collision_binds_to_the_disambiguated_slug(tmp_path, monkey
     monkeypatch.setattr(STORE, "find_repo", lambda name: repo)
     monkeypatch.setattr(STORE, "is_jj", lambda path: True)
 
-    def _fake_create(repo_name, slug, purpose=""):
+    def _fake_create(repo_name, slug, purpose="", **kwargs):
         path = tmp_path / "ws" / slug
         path.mkdir(parents=True, exist_ok=True)
         STORE.write_record(
