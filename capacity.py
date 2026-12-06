@@ -29,6 +29,7 @@ and the delegation-config fallback are imported lazily inside functions.
 
 from __future__ import annotations
 
+import datetime as _datetime
 import json
 import logging
 import os
@@ -178,6 +179,138 @@ def close_ended_rows(*, apply: bool = False) -> dict[str, Any]:
                 closed += int(cur.rowcount or 0)
         except Exception:
             logger.debug("capacity ledger: could not close row %s", row.get("id"), exc_info=True)
+    report["closed"] = closed
+    return report
+
+
+# ── the ghost sweep ───────────────────────────────────────────────────────────
+
+SWEEP_DEFAULT_HOURS = 24.0
+SWEEP_KV_KEY = "capacity_sweep_at"
+
+
+def _row_age_hours(row: dict[str, Any], now: float | None = None) -> float:
+    """Age of an open row in hours; infinity when ``started_at`` is unreadable.
+
+    WHY infinity: an unparseable timestamp is not evidence of youth. The cutoff
+    exists to protect a spawn that has not written its binding yet, and that
+    window is minutes, not days.
+    """
+    raw = str(row.get("started_at") or "")
+    if not raw:
+        return float("inf")
+    try:
+        started = _datetime.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return float("inf")
+    clock = time.time() if now is None else now
+    return (clock - started.replace(tzinfo=_datetime.UTC).timestamp()) / 3600.0
+
+
+def _manifest_is_fresh(path: Path, now: float | None = None) -> bool:
+    """True when a manifest has been touched recently enough to mean anything.
+
+    WHY a freshness bound: a delegation whose writer crashed mid-run leaves a
+    manifest saying "running" forever. Without this, every row referencing that
+    delegation is exempt from the sweep permanently - the leak would survive the
+    very fix meant to clear it. Same rule as ``_log_is_live``.
+    """
+    clock = time.time() if now is None else now
+    try:
+        return (clock - path.stat().st_mtime) <= DEFAULT_STALE_SECONDS
+    except OSError:
+        return False
+
+
+def _running_delegations(now: float | None = None) -> set[str]:
+    """Delegation ids whose FRESH manifest still has a task that is not completed."""
+    out: set[str] = set()
+    base = live_transcript_root()
+    if not base:
+        return out
+    try:
+        manifests = sorted(base.glob("*/manifest.json"))
+    except OSError:
+        return out
+    for path in manifests:
+        if not _manifest_is_fresh(path, now):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        tasks = data.get("tasks") or []
+        if any(str((t or {}).get("status") or "") != "completed" for t in tasks):
+            out.add(str(data.get("delegation_id") or path.parent.name))
+    return out
+
+
+def stale_open_rows(
+    *,
+    older_than_hours: float = SWEEP_DEFAULT_HOURS,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Open rows with evidence that the child is gone, and old enough to act on.
+
+    Three kinds of evidence, each of which must also survive the age cutoff:
+
+    - ``session-ended``  the child's binding records ``session_ended_at``;
+    - ``no binding``     nothing in the DB ever knew this session;
+    - ``shell binding``  a binding with no ``mode`` that never ended. Every real
+      session is written with a mode (``repo``/``chatting``/``external``); a
+      modeless row is a probe artifact or a purged session. Measured live: 6 of
+      197 bindings are modeless and all six are probe rows.
+
+    A row with a real, unended binding is never stale, and neither is one whose
+    delegation manifest is fresh and unfinished. That is the safety half, and
+    the reason this is not a pid check - pids are reused.
+    """
+    clock = time.time() if now is None else now
+    running = _running_delegations(clock)
+    out: list[dict[str, Any]] = []
+    for row in open_rows_any_pid():
+        if _row_age_hours(row, clock) < older_than_hours:
+            continue
+        did = str(row.get("delegation_id") or "")
+        if did and did in running:
+            continue
+        sid = str(row.get("child_session_id") or "")
+        try:
+            record = db.read_binding(sid) if sid else None
+        except Exception:
+            continue
+        if not record:
+            out.append({**row, "evidence": "no binding"})
+            continue
+        if record.get("session_ended_at"):
+            out.append({**row, "evidence": "session-ended"})
+            continue
+        if not str(record.get("mode") or ""):
+            out.append({**row, "evidence": "shell binding"})
+    return out
+
+
+def close_stale_rows(*, apply: bool = False) -> dict[str, Any]:
+    """Close the stale rows. Report-only unless ``apply``. Never raises."""
+    rows = stale_open_rows()
+    report: dict[str, Any] = {"rows": len(rows), "closed": 0, "applied": bool(apply)}
+    if not apply or not rows:
+        return report
+    now = _utc_now()
+    closed = 0
+    for row in rows:
+        try:
+            with db.transaction() as conn:
+                cur = conn.execute(
+                    "UPDATE child_capacity SET ended_at=?"
+                    " WHERE subagent_id=? AND ended_at=''",
+                    (now, row.get("subagent_id")),
+                )
+                closed += int(cur.rowcount or 0)
+        except Exception:
+            logger.debug("capacity ledger: could not close stale row %s", row.get("id"), exc_info=True)
     report["closed"] = closed
     return report
 
