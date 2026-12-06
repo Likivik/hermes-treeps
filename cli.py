@@ -306,7 +306,10 @@ def _cli(args) -> int:
                 if label in ("skipped", "unknown"):
                     detail = f" ({out.get('reason', '')})"
                 elif out.get("behind"):
-                    detail = f" {out['parent'][:8]} -> {out['remote'][:8]}"
+                    # position, not parent: a repo cloned straight onto trunk has
+                    # a null @-, and the position is what "behind" compares.
+                    at = out.get("position") or out.get("parent") or "?"
+                    detail = f" {str(at)[:8]} -> {str(out['remote'])[:8]}"
                 print(f"{name}: {label}{detail}")
             return 0
 
