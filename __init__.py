@@ -78,6 +78,19 @@ def _on_session_start(session_id: str = "", **kw: Any) -> None:
         except Exception:
             logger.debug("checkout refresh skipped for %s", sid, exc_info=True)
 
+        # The capacity ledger leaks a slot whenever a child dies without the
+        # subagent_stop hook: its open row stays forever and the pool shrinks
+        # (measured 2026-12-06: 4 of 8 slots phantom). Closing is evidence-based
+        # (capacity.stale_open_rows); the hour gate keeps it off session starts.
+        try:
+            if time.time() - float(db.get_kv(capacity.SWEEP_KV_KEY) or 0) > 3600:
+                report = capacity.close_stale_rows(apply=True)
+                db.set_kv(capacity.SWEEP_KV_KEY, str(time.time()))
+                if report.get("closed"):
+                    logger.info("capacity ledger: closed %d ghost row(s)", report["closed"])
+        except Exception:
+            logger.debug("capacity sweep skipped", exc_info=True)
+
         if detail["state"] == "bound":
             # Resumed session: re-pin (a chatting session has no path, and
             # pinning "" would look like a workspace).
