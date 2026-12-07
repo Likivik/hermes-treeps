@@ -180,3 +180,24 @@ def test_a_binding_carries_the_repo_id(tmp_path):
 def test_a_binding_without_a_path_keeps_an_empty_id(tmp_path):
     STORE.write_state("sess-chat", {"mode": "chatting", "path": None})
     assert (PLUGIN.db.read_binding("sess-chat")["repo_id"] or "") == ""
+
+
+# ── the gate refuses to work on the wrong repository ────────────────────────
+
+def test_the_gate_blocks_a_swapped_repository(tmp_path):
+    import importlib
+
+    gate = importlib.import_module("hermes_treeps.gate")
+    repo = _jj_repo(tmp_path / "proj", remote="git@github.com:Likivik/proj.git")
+    STORE.write_state("swap-sess", {"mode": "repo", "repo": "proj", "slug": "x", "path": str(repo)})
+    state = PLUGIN.db.read_binding("swap-sess")
+    assert gate._identity_block(state) is None, "nothing changed yet"
+
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin",
+                    "git@github.com:someone/proj.git"], check=True, capture_output=True)
+    STORE.register_repo(repo)          # the session-start refresh would do this
+
+    block = gate._identity_block(PLUGIN.db.read_binding("swap-sess"))
+    assert block and block["action"] == "block", block
+    assert "someone/proj" in block["message"]
+    assert "github.com/likivik/proj" in block["message"]

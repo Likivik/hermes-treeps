@@ -1047,9 +1047,16 @@ def repo_by_id(ident: str) -> dict[str, Any] | None:
 
 
 def repo_by_path(path: str) -> dict[str, Any] | None:
+    """The identity currently living at ``path``, newest registration first.
+
+    WHY ORDER BY: after a swap the path has TWO rows (the old id keeps its
+    history, the new one is added). The newest is what is on disk now.
+    """
     with connect() as conn:
         conn.row_factory = sqlite3.Row
-        row = conn.execute("SELECT * FROM repos WHERE path=?", (str(path),)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM repos WHERE path=? ORDER BY last_seen DESC LIMIT 1", (str(path),)
+        ).fetchone()
     return _repo_dict(row) if row else None
 
 
