@@ -40,6 +40,11 @@ def drift() -> dict[str, list[dict[str, Any]]]:
         "pinned_child": [],
         "orphan_binding": [],
         "dead_binding_path": [],
+        # Identity drift. A name that resolves to two remotes (a project and its
+        # fork) and a path whose origin changed under a recorded identity (the
+        # directory was deleted and refilled with a different repository).
+        "repo_name_ambiguous": [],
+        "repo_id_mismatch": [],
     }
 
     for item in store.list_workspaces():
@@ -58,6 +63,42 @@ def drift() -> dict[str, list[dict[str, Any]]]:
 
     for row in _dead_capacity_rows():
         out["dead_capacity_row"].append(row)
+
+    # ── identity drift ──────────────────────────────────────────────────────
+    # Both checks read the registry, and both answer a question no other
+    # finding can: "is this name still the repository we think it is?"
+    try:
+        rows = db.repo_rows()
+    except Exception:
+        rows = []
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_name.setdefault(str(row.get("name") or ""), []).append(row)
+    for name, group in by_name.items():
+        if len({r.get("id") for r in group}) > 1:
+            out["repo_name_ambiguous"].append(
+                {
+                    "repo": name,
+                    "reason": "one name, different remotes",
+                    "paths": [r.get("path") for r in group],
+                }
+            )
+    for row in rows:
+        path = Path(str(row.get("path") or ""))
+        if not row.get("path") or not path.exists():
+            continue
+        try:
+            current = store.repo_id(path)
+        except Exception:
+            continue
+        if current and current != row.get("id"):
+            out["repo_id_mismatch"].append(
+                {
+                    "repo": row.get("name"),
+                    "path": str(path),
+                    "reason": f"{row.get('id')} -> {current}",
+                }
+            )
 
     orphan, dead = _binding_drift()
     out["orphan_binding"].extend(orphan)

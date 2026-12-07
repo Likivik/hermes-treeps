@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS bindings (
     repo             TEXT,
     slug             TEXT,
     path             TEXT,
+    repo_id          TEXT NOT NULL DEFAULT '',
     title            TEXT,
     inherited_from   TEXT,
     inherited_at     TEXT,
@@ -269,6 +270,7 @@ CREATE TABLE IF NOT EXISTS bindings (
     repo             TEXT,
     slug             TEXT,
     path             TEXT,
+    repo_id          TEXT NOT NULL DEFAULT '',
     title            TEXT,
     inherited_from   TEXT,
     inherited_at     TEXT,
@@ -452,6 +454,26 @@ CREATE INDEX IF NOT EXISTS child_capacity_open_idx
 # only fires when user_version changes. A table added in a release that keeps
 # the same version would therefore never be created on an install that had
 # already migrated.
+# The repo registry: one row per remote identity.
+#
+# WHY its own table and its own executescript: same reason as LATE_TABLES - a
+# table added inside a versioned migration never reaches an install that already
+# migrated. "WHERE the repo lives" (root/path) changes; the id does not.
+REPO_TABLES = """
+CREATE TABLE IF NOT EXISTS repos (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL DEFAULT '',
+    root       TEXT NOT NULL DEFAULT '',
+    path       TEXT NOT NULL DEFAULT '',
+    vcs        TEXT NOT NULL DEFAULT 'jj',
+    origin_url TEXT NOT NULL DEFAULT '',
+    first_seen TEXT NOT NULL DEFAULT '',
+    last_seen  TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS repos_name_idx ON repos(name);
+CREATE INDEX IF NOT EXISTS repos_path_idx ON repos(path);
+"""
+
 LATE_TABLES = """
 -- The lineage edge, in its own table.
 --
@@ -489,6 +511,7 @@ CREATE INDEX IF NOT EXISTS session_edges_parent_idx
 V5_COLUMNS = (
     ("child_reports", "report_seq", "INTEGER NOT NULL DEFAULT 0"),
     ("bindings", "parent_session_id", "TEXT NOT NULL DEFAULT ''"),
+    ("bindings", "repo_id", "TEXT NOT NULL DEFAULT ''"),
 )
 
 # The keys of a session record that get their own column. Everything else a
@@ -498,7 +521,7 @@ V5_COLUMNS = (
 # made the key vanish from both the column AND extra - the bug that left every
 # post-restart child with no edge.
 BINDING_COLUMNS = (
-    "mode", "repo", "slug", "path", "title",
+    "mode", "repo", "repo_id", "slug", "path", "title",
     "inherited_from", "inherited_at", "session_ended_at",
 )
 
@@ -791,6 +814,7 @@ def _open_connection(path: str) -> sqlite3.Connection:
             # session_edges was born missing on the live database.
             # CREATE TABLE IF NOT EXISTS is a no-op on the second open.
             conn.executescript(LATE_TABLES)
+            conn.executescript(REPO_TABLES)
             conn.commit()
             # Record the version on the SAME connection, for fresh AND existing
             # databases alike: a future migration reads this row to decide what
@@ -993,6 +1017,56 @@ def transaction(commit: bool = True) -> Iterator[sqlite3.Connection]:
 # ── kv helpers (tokens, caches, markers) ─────────────────────────────────────
 
 
+def record_repo(ident: str, *, name: str, root: str, path: str, vcs: str, origin_url: str) -> None:
+    """Upsert one registry row. Never raises - a registry write is not load-bearing."""
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    try:
+        with transaction() as conn:
+            conn.execute(
+                "INSERT INTO repos(id, name, root, path, vcs, origin_url, first_seen, last_seen)"
+                " VALUES(?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(id) DO UPDATE SET name=excluded.name, root=excluded.root,"
+                " path=excluded.path, vcs=excluded.vcs, origin_url=excluded.origin_url,"
+                " last_seen=excluded.last_seen",
+                (ident, name, root, path, vcs, origin_url, now, now),
+            )
+    except Exception:
+        logger.debug("repo registry: could not record %s", ident, exc_info=True)
+
+
+def _repo_dict(row) -> dict[str, Any]:
+    return {k: row[k] for k in ("id", "name", "root", "path", "vcs", "origin_url",
+                                "first_seen", "last_seen")}
+
+
+def repo_by_id(ident: str) -> dict[str, Any] | None:
+    with connect() as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM repos WHERE id=?", (ident,)).fetchone()
+    return _repo_dict(row) if row else None
+
+
+def repo_by_path(path: str) -> dict[str, Any] | None:
+    with connect() as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM repos WHERE path=?", (str(path),)).fetchone()
+    return _repo_dict(row) if row else None
+
+
+def repo_rows() -> list[dict[str, Any]]:
+    with connect() as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT * FROM repos ORDER BY name, root").fetchall()
+    return [_repo_dict(r) for r in rows]
+
+
+def kv_keys(prefix: str = "") -> list[str]:
+    """Every kv key, or those starting with ``prefix``. Read-only."""
+    with connect() as conn:
+        rows = conn.execute("SELECT key FROM kv WHERE key LIKE ?", (prefix + "%",)).fetchall()
+    return [r[0] for r in rows]
+
+
 def get_kv(key: str, default: str | None = None) -> str | None:
     conn = connect()
     row = conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
@@ -1075,6 +1149,10 @@ def read_binding(session_id: str) -> dict[str, Any] | None:
     if isinstance(extra, dict):
         for k, v in extra.items():
             payload.setdefault(k, v)
+    # repo_id lives ONLY in a column (it is derived, never part of the payload
+    # callers write), so surface it for readers. Other columns stay out of the
+    # record on purpose: inherited_from present-but-empty was a real bug once.
+    payload.setdefault("repo_id", row["repo_id"])
     payload["session_id"] = row["session_id"]
     payload["updated_at"] = row["updated_at"]
     return payload
@@ -1089,9 +1167,10 @@ def write_binding(session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     with transaction() as conn:
         conn.execute(
             "INSERT INTO bindings(session_id, mode, repo, slug, path, title, inherited_from,"
-            " inherited_at, session_ended_at, updated_at, extra, payload)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
-            " ON CONFLICT(session_id) DO UPDATE SET mode=excluded.mode, repo=excluded.repo,"
+            " inherited_at, session_ended_at, updated_at, repo_id, extra, payload)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(session_id) DO UPDATE SET mode=excluded.mode,"
+            " repo_id=excluded.repo_id, repo=excluded.repo,"
             " slug=excluded.slug, path=excluded.path, title=excluded.title,"
             " inherited_from=excluded.inherited_from, inherited_at=excluded.inherited_at,"
             " session_ended_at=excluded.session_ended_at, updated_at=excluded.updated_at,"
@@ -1107,6 +1186,7 @@ def write_binding(session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
                 payload.get("inherited_at"),
                 payload.get("session_ended_at"),
                 payload["updated_at"],
+                str(payload.get("repo_id") or ""),
                 json.dumps(extra, sort_keys=True),
                 json.dumps(payload, sort_keys=True),
             ),
