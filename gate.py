@@ -199,6 +199,42 @@ def _stale_block(detail: dict, listing: str) -> dict:
         ),
     }
 
+def _identity_block(state: dict) -> dict[str, Any] | None:
+    """Block when the bound path now holds a DIFFERENT repository.
+
+    WHY: a directory can be deleted and refilled with another checkout under the
+    same name. The session's binding still names the old identity, so every tool
+    call would quietly work on code the session never agreed to. The registry is
+    the evidence: it is refreshed at session start, and this check is a single
+    row read - no subprocess on the hot path.
+    """
+    bound = str(state.get("repo_id") or "")
+    path = str(state.get("path") or "")
+    if not bound or not path:
+        return None
+    try:
+        row = db.repo_by_path(path) or {}
+    except Exception:
+        return None
+    current = str(row.get("id") or "")
+    if not current or current == bound:
+        return None
+    return {
+        "action": "block",
+        "message": (
+            "This session's workspace is bound to a DIFFERENT repository than the one "
+            f"now on disk at {path}.\n"
+            f"  bound:   {bound}\n"
+            f"  on disk: {current}\n"
+            "The directory was replaced (deleted and refilled, or re-cloned from "
+            "another remote). Nothing was changed by this check - the session is "
+            "simply not allowed to work here on the old assumption.\n"
+            "  ws_new(path=<other path>, rebind=true) - bind where this session's work lives\n"
+            "  ws_chatting()                          - talk-only"
+        ),
+    }
+
+
 def _resolve_child_parent(child_sid: str) -> str:
     """The parent session id of THIS child, from per-child channels only.
 
@@ -437,6 +473,9 @@ def _on_pre_tool_call(tool_name: str = "", session_id: str = "", **kw: Any) -> d
             # one, so a long-running child is never mistaken for an orphan.
             try:
                 state = store.read_state(sid) or {}
+                identity = _identity_block(state)
+                if identity:
+                    return identity
                 if str(state.get("purpose") or "").startswith(store.CHILD_PURPOSE_PREFIX):
                     store.record_child_heartbeat(sid)
                 else:
