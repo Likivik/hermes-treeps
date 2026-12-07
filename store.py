@@ -181,7 +181,18 @@ def read_state(session_id: str) -> dict[str, Any] | None:
 
 
 def write_state(session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Replace a session record. One row, one transaction."""
+    """Replace a session record. One row, one transaction.
+
+    Stamps ``repo_id`` from the record's own path, so a later origin swap can be
+    told apart from the repository this session was bound to. Best effort: a
+    binding is never refused because the remote could not be read.
+    """
+    payload = dict(payload)
+    if payload.get("path") and not payload.get("repo_id"):
+        try:
+            payload["repo_id"] = repo_id(Path(str(payload["path"])))
+        except Exception:
+            logger.debug("could not derive repo_id for %s", payload.get("path"), exc_info=True)
     return db.write_binding(session_id, payload)
 
 
@@ -255,15 +266,130 @@ def mark_chatting(session_id: str, title: str = "") -> dict[str, Any]:
 # (moving a jj workspace leaves jj's internal workspace name stale).
 
 
+_SCP_RE = re.compile(r"^(?:[\w.-]+@)?([^:/]+)[:/](.+)$")
+
+
+def _origin_url(path: Path) -> str:
+    """The ``origin`` remote URL of a checkout, from jj first, then git.
+
+    Both are on-disk reads. jj's answer wins because the plugin runs jj
+    operations; git is the fallback for a non-colocated or git-only tree.
+    """
+    for args in (
+        ["jj", "-R", str(path), "git", "remote", "list"],
+        ["git", "-C", str(path), "remote", "get-url", "origin"],
+    ):
+        try:
+            proc = subprocess.run(args, capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode != 0:
+            continue
+        out = (proc.stdout or "").strip()
+        if not out:
+            continue
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "origin":
+                return parts[1]
+        if len(out.splitlines()) == 1 and " " not in out:
+            return out          # git's bare URL
+    return ""
+
+
+def _split_remote(url: str) -> tuple[str, str, str]:
+    """(host, owner, name) from any of the URL shapes actually in use here.
+
+    Shapes: ``git@host:owner/name.git``, ``ssh://git@host/owner/name.git``,
+    ``https://host/owner/name(.git)``, ``file:///path/name.git``. Anything else
+    returns empties, which the caller turns into a path-based identity.
+    """
+    url = (url or "").strip()
+    if not url:
+        return "", "", ""
+    if url.startswith("file://"):
+        rest = url[len("file://"):].lstrip("/")
+        rest = rest[:-4] if rest.endswith(".git") else rest
+        if not rest:
+            return "", "", ""
+        return "file", "local", rest
+    if "://" in url:
+        _scheme, rest = url.split("://", 1)
+        rest = rest.rsplit("@", 1)[-1]
+        host, _, tail = rest.partition("/")
+        parts = [p for p in tail.split("/") if p]
+    else:
+        match = _SCP_RE.match(url)
+        if not match:
+            return "", "", ""
+        host, _, tail = match.group(1), ":", match.group(2)
+        parts = [p for p in tail.split("/") if p]
+    if not host or len(parts) < 2:
+        return "", "", ""
+    name = parts[-1]
+    if name.endswith(".git"):
+        name = name[: -len(".git")]
+    return host.lower(), "/".join(parts[:-1]), name
+
+
+def repo_id(path: Path) -> str:
+    """Canonical identity: ``host/owner/name`` from origin, else ``local:<path>``.
+
+    WHY the remote and not the directory name: two checkouts can share a name
+    (a project and its fork), and a directory can be deleted and refilled with a
+    different repository. The remote is the only fact that survives both.
+    """
+    host, owner, name = _split_remote(_origin_url(path))
+    if host:
+        return f"{host}/{owner}/{name}".lower()
+    return f"local:{Path(path).resolve()}"
+
+
+def register_repo(path: Path) -> str:
+    """Record where this identity currently lives; returns the id.
+
+    A path that now carries a different origin produces a DIFFERENT id, so the
+    old rows keep pointing at the repository they were written for instead of
+    silently describing the new one.
+    """
+    path = Path(path).resolve()
+    ident = repo_id(path)
+    url = _origin_url(path)
+    root = ""
+    for base in repo_roots():
+        try:
+            if path.parent == Path(base).resolve():
+                root = str(Path(base))
+                break
+        except OSError:
+            continue
+    db.record_repo(
+        ident, name=path.name, root=root, path=str(path),
+        vcs="jj" if (path / ".jj").exists() else "git", origin_url=url,
+    )
+    return ident
+
+
 def find_repo(name: str) -> Path:
     """Locate a repo by name under the configured repo roots."""
     if not _SLUG_RE.match(name.lower()):
         raise WorkspaceError(f"invalid repo name {name!r}")
     roots = repo_roots()
+    found: list[Path] = []
     for base in roots:
         cand = Path(base) / name
         if (cand / ".jj").exists() or (cand / ".git").exists() or (cand / ".git").is_file():
-            return cand
+            found.append(cand)
+    # A name that matches more than one root is an ERROR, not a coin flip: a
+    # project and its fork commonly share a directory name, and silently taking
+    # the first root would bind, refresh and gate the wrong repository.
+    if len(found) > 1:
+        raise WorkspaceError(
+            f"repo name {name!r} is ambiguous - more than one root has it: "
+            + ", ".join(str(p) for p in found)
+        )
+    if found:
+        return found[0]
     raise WorkspaceError(
         f"no repo {name!r} under {' or '.join(roots)} - existing: "
         + ", ".join(sorted(p.name for b in roots if Path(b).is_dir() for p in Path(b).iterdir()))[:300]

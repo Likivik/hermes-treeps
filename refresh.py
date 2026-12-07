@@ -172,9 +172,25 @@ def status(repo: Path) -> dict[str, Any]:
     }
 
 
+def _repo_key(repo: Path) -> str:
+    """The identity the gate is keyed by: the remote-derived id, else the path.
+
+    WHY not the path (the old key): a moved or renamed directory left the marker
+    behind and started unmarked, and two checkouts of one remote could not share
+    a throttle. The id fixes both and needs no migration - the old keys simply
+    stop being read.
+    """
+    try:
+        from . import store
+
+        return store.repo_id(repo)
+    except Exception:
+        return str(repo)
+
+
 def _recent(repo: Path, now: float) -> bool:
     """Has ANY session checked this repo within the configured interval?"""
-    raw = db.get_kv(CHECK_KEY.format(repo))
+    raw = db.get_kv(CHECK_KEY.format(_repo_key(repo)))
     if not raw:
         return False
     try:
@@ -189,7 +205,7 @@ def _done_this_session(session_id: str) -> bool:
 
 def _mark(repo: Path, session_id: str, now: float) -> None:
     """Record that a check HAPPENED. Only ever called once the probe has run."""
-    db.set_kv(CHECK_KEY.format(repo), str(now))
+    db.set_kv(CHECK_KEY.format(_repo_key(repo)), str(now))
     if session_id:
         db.set_kv(SESSION_KEY.format(session_id), "1")
 
@@ -212,6 +228,15 @@ def refresh(
     background callers from each other; they must not refuse a person.
     """
     now = time.time() if now is None else now
+    # Register where this identity lives right now. Cheap, idempotent, and it is
+    # what lets reconcile notice a directory that was refilled with a different
+    # repository later.
+    try:
+        from . import store as _store
+
+        _store.register_repo(repo)
+    except Exception:
+        logger.debug("could not register %s", repo, exc_info=True)
     if force:
         session_id = ""
     elif _done_this_session(session_id):
