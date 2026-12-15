@@ -150,6 +150,31 @@ def _on_session_finalize(session_id: str = "", **kw: Any) -> None:
     except Exception:
         logger.debug("could not stamp session end", exc_info=True)
 
+
+def _on_session_end(session_id: str = "", **kw: Any) -> None:
+    """Stamp the binding ended when the gateway ends a session.
+
+    WHY this exists alongside ``_on_session_finalize``: one-shot CLI sessions
+    are never finalized - the gateway reaps them (``end_reason
+    ws_orphan_reap``) and fires ``on_session_end`` instead. Without this the
+    ``mode=chatting`` binding keeps no end stamp and the row stays live
+    forever.
+
+    Set-once and never-creating: an unknown session is not given a row, and
+    an existing ``session_ended_at`` is the truth and is never overwritten.
+    """
+    try:
+        sid = session_id or _session_id(kw)
+        state = store.read_state(sid)
+        if not isinstance(state, dict):
+            return  # unknown session: never create a binding here
+        if state.get("session_ended_at"):
+            return  # the first end wins
+        state["session_ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        store.write_state(sid, state)
+    except Exception:
+        logger.debug("could not stamp session end", exc_info=True)
+
 # ── child-end reporting (subagent_start / subagent_stop) ────────────────────
 #
 # WHY these two hooks and not ``on_session_end``: the host's subagent hooks
@@ -396,6 +421,7 @@ def register(ctx) -> None:
     ctx.register_hook("pre_tool_call", _on_pre_tool_call)
     ctx.register_hook("on_session_start", _on_session_start)
     ctx.register_hook("on_session_finalize", _on_session_finalize)
+    ctx.register_hook("on_session_end", _on_session_end)
     # The host's dedicated subagent lifecycle hooks. NOT on_session_end: that
     # one fires when a session is finalized and carries no parent/child
     # relationship, so it cannot tell the parent which workspace its child
