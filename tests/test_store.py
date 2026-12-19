@@ -64,8 +64,8 @@ def test_find_workspace_refuses_traversal_slugs(tmp_path, monkeypatch, bad_slug)
     """A slug is a NAME, never a path.
 
     Prevents (P0-3): find_workspace() built `root.glob(f"*/{slug}")`, so a slug
-    like "../../outside/victim" resolved to a path OUTSIDE the root. rename()
-    then MOVED it and retire() `rm -rf`'d it - deleting an arbitrary tree.
+    like "../../outside/victim" resolved to a path OUTSIDE the root. retire()
+    then `rm -rf`'d it - deleting an arbitrary tree.
 
     The victim directory really exists here, so a slug that MATCHES something
     outside the root is caught: a slug that matched nothing would raise the
@@ -110,41 +110,6 @@ def test_find_workspace_finds_a_real_workspace(tmp_path, monkeypatch):
     """The happy path still works - the fix must not break normal use."""
     root = _fake_root(tmp_path, monkeypatch)
     assert STORE.find_workspace("ws1") == root / "repo" / "ws1"
-
-
-# ── rename: the old slug is validated too ─────────────────────────────────────
-
-
-def test_rename_refuses_an_invalid_old_slug(tmp_path, monkeypatch):
-    """rename() MOVES a directory, so the OLD slug must be validated as well.
-
-    Prevents (P0-3): rename() validated only new_slug, so a traversal in
-    old_slug moved a tree from outside the root.
-    """
-    _fake_root(tmp_path, monkeypatch)
-    with pytest.raises(WorkspaceError) as exc:
-        STORE.rename("../../outside/victim", "newname")
-    assert "invalid slug" in str(exc.value)
-    with pytest.raises(WorkspaceError) as exc:
-        STORE.rename("ws1", "../../outside/victim")
-    assert "invalid new slug" in str(exc.value)
-
-
-def test_rename_moves_a_real_workspace(tmp_path, monkeypatch):
-    """The happy path still works - and the record follows the directory."""
-    root = _fake_root(tmp_path, monkeypatch)
-    STORE.rename("ws1", "ws2")
-    assert not (root / "repo" / "ws1").exists()
-    assert (root / "repo" / "ws2").is_dir()
-    # The record moved with it: keyed by (repo, slug), so the old row is gone
-    # and the new one carries the new path.
-    assert STORE.read_record(root / "repo" / "ws1") is None
-    rec = STORE.read_record(root / "repo" / "ws2")
-    assert rec is not None and rec["path"] == str(root / "repo" / "ws2"), rec
-    assert rec["slug"] == "ws2", rec
-    # The session rows moved with the workspace (a stale row would keep the
-    # old workspace claiming the session, and retire() would refuse it).
-    assert rec["sessions"] == ["sid-a"], rec
 
 
 # ── detach ────────────────────────────────────────────────────────────────────
@@ -370,3 +335,18 @@ def test_a_clean_child_workspace_becomes_retirable_after_the_ttl(tmp_path, monke
     assert ws.name in slugs, tiers
 
 
+
+
+# ── ws_rename is gone: names are minted, never caller-supplied (TODO 9) ─────
+
+
+def test_store_has_no_rename():
+    """The naming policy makes renames impossible by construction."""
+    assert not hasattr(STORE, "rename")
+
+
+def test_ws_rename_is_not_registered():
+    from plugin_loader import TOOLS
+
+    names = {name for name, _schema, _fn in TOOLS._ws_tools()}
+    assert "ws_rename" not in names, names

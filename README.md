@@ -13,7 +13,7 @@ else's tree.
 
 | File | Purpose |
 |---|---|
-| `__init__.py` | tools (`ws_new`, `ws_chatting`, `ws_rename`, `ws_status`, `ws_doctor`), the tool gate, `hermes ws` CLI, system-prompt section |
+| `__init__.py` | tools (`ws_new`, `ws_chatting`, `ws_status`, `ws_doctor`), the tool gate, `hermes ws` CLI, system-prompt section |
 | `telegram_picker.py` | Telegram inline keyboard: repo picker on `/new`, tap handling, `/wsbtn` |
 | `store.py` | workspaces, session records, tokens, remote repo listing (GitHub + Forgejo), retire ladder, gc tiers |
 | `db.py` | the SQLite schema and every query: sessions, bindings, workspaces, remote cache |
@@ -21,7 +21,7 @@ else's tree.
 | `capacity.py` | the live-child ledger: subagent hooks open/close rows, the gate counts the open ones (pid-liveness-filtered, per profile) |
 | `discovery.py` | repo discovery: local roots plus the GitHub/Forgejo catalogue |
 | `vcs.py` | the jj/git adapter: one API, two backends |
-| `prepare.py` | workspace prepare step: copies ignored files (`.env`), optional setup command |
+| `prepare.py` | workspace prepare step: reports ignored files, optionally copies opt-in files and runs a setup command |
 | `childspace.py` | per-delegation child workspaces (one tree per child, never shared) |
 | `childreport.py` | child-end reporting: the child's end state for the parent, and the immediate reclamation that follows it |
 | `jjlayout.py` | jj workspace layout facts: is this a jj workspace, is it the primary one, which session paths are live |
@@ -81,10 +81,9 @@ else's tree.
   If the repo is nowhere, the error names the remotes that do exist, so nobody
   keeps guessing repo names. `ws_doctor` lists the same picture
   (`repo_roots`, `local_candidates`, `remote_candidates`).
-- **Titles** — the greeting requires a session title; it becomes the workspace
-  slug. Picker taps without a title get a temporary name and can be renamed
-  with `ws_rename` (jj-safe: workspaces are keyed by working-copy commit, not
-  path).
+- **Titles** — the greeting requires a session title; it becomes metadata on
+  the binding. Workspace names are minted from the repo and the full session
+  id (`<repo>-<session id>`), never renamed.
 - **Retire ladder** — `hermes ws retire <slug>` refuses on open PRs (matched to
   the workspace's own branches), dirty trees, unpushed commits, and live
   sessions. `--force` overrides unverifiable checks; `--ultraforce` overrides
@@ -392,7 +391,7 @@ plugins:
         forgejo_url: ""                         # e.g. https://forgejo.example
         prepare_enabled: true                  # run the workspace prepare step
         prepare_command: ""                    # shell command run inside the new workspace
-        prepare_files: [".env"]                # repo-relative files copied into the workspace
+        prepare_files: []                      # opt-in repo-relative files copied; ignored files are reported, not copied
         prepare_timeout_seconds: 300           # ceiling on the prepare command (1-3600)
         child_immediate_reclaim: true           # reclaim a child's tree the moment it stops
 ```
