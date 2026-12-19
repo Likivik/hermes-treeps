@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import time
+from pathlib import Path
 from typing import Any, Mapping
 
 from . import capacity, childreport, db, delegation_backend, prepare, refresh, store
@@ -175,6 +176,99 @@ def _on_session_end(session_id: str = "", **kw: Any) -> None:
         store.write_state(sid, state)
     except Exception:
         logger.debug("could not stamp session end", exc_info=True)
+
+
+# ── on_session_delete (the authoritative removal trigger) ────────────────────
+# Fired upstream by session retention after a committed delete, prune or
+# deliberate archive (payload: session_id, reason, and deleted_ids for a bulk
+# verb). Auto-archive is a silent flag flip and fires nothing; reconcile reads
+# state.db as its safety net. Detach/finalize is NOT a trigger and never comes
+# through this hook.
+AUTHORITATIVE_DELETE_REASONS = frozenset({"delete", "prune", "archive", "empty_sweep"})
+
+
+def _on_session_delete(
+    session_id: str = "", reason: str = "delete", deleted_ids: Any = None, **kw: Any
+) -> None:
+    """Stamp the binding ended with the reason, then retire the creator's tree.
+
+    Guards, in order: unknown sessions are never created; the trigger reason
+    must be authoritative; only a managed ``mode=repo`` tree (never an external
+    dir); only a tree whose creating session is this one; children are left to
+    their own lifecycle. The actual removal goes through ``store.retire`` so
+    the fail-closed dirty guard, unpushed/PR refusals and the vcs-aware
+    teardown all apply — a held/refused tree is simply left in place and
+    reported by reconcile.
+    """
+    try:
+        ids: list[str] = []
+        for raw in list(deleted_ids or []) + [session_id or _session_id(kw)]:
+            sid = str(raw or "")
+            if sid and sid not in ids:
+                ids.append(sid)
+        if not ids:
+            return
+        r = str(reason or "delete").strip().lower()
+        for sid in ids:
+            try:
+                _handle_session_deleted(sid, r)
+            except Exception:
+                logger.warning("on_session_delete: could not handle %s", sid, exc_info=True)
+    except Exception:
+        logger.warning("on_session_delete: hook failed", exc_info=True)
+
+
+def _handle_session_deleted(sid: str, reason: str) -> None:
+    state = store.read_state(sid)
+    if not isinstance(state, dict):
+        return  # unknown session: never create a binding here
+    if not state.get("session_ended_at"):
+        # Set-once like _on_session_end: the first end wins and carries the
+        # reason. A later trigger may still retire a tree the first could not.
+        state["session_ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        state["session_end_reason"] = reason
+        store.write_state(sid, state)
+    if reason not in AUTHORITATIVE_DELETE_REASONS:
+        return
+    if state.get("mode") != "repo":
+        # Externals are never removed by any trigger (we don't own them).
+        return
+    path = str(state.get("path") or "")
+    if not path:
+        return
+    record = store.read_record(Path(path))
+    if not isinstance(record, dict) or not record:
+        return
+    if store.is_child_purpose(record.get("purpose")):
+        # Children have their own lifecycle (subagent_stop / reclaim).
+        return
+    if store.workspace_creator(record) != sid:
+        logger.info(
+            "on_session_delete: %s is not the creator of %s; not retiring",
+            sid, str(record.get("slug") or path),
+        )
+        return
+    slug = str(record.get("slug") or state.get("slug") or "")
+    if not slug:
+        return
+    try:
+        store.retire(slug, allow_unpushed=False)
+    except Exception as exc:
+        # Fail-closed: a dirty, unpushed, PR-held or teardown-held tree stays
+        # on disk with its row (and hold marker) for reconcile to report.
+        logger.warning(
+            "on_session_delete: held %s (session %s, reason %s): %s", slug, sid, reason, exc
+        )
+        return
+    if reason == "archive":
+        # Archive is resumable upstream, but the policy keeps the ledger row
+        # so the binding history survives the removed tree.
+        state["workspace_retired"] = True
+        state["retired_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        try:
+            store.write_state(sid, state)
+        except Exception:
+            logger.warning("on_session_delete: could not keep archive ledger row for %s", sid)
 
 # ── child-end reporting (subagent_start / subagent_stop) ────────────────────
 #
@@ -423,6 +517,10 @@ def register(ctx) -> None:
     ctx.register_hook("on_session_start", _on_session_start)
     ctx.register_hook("on_session_finalize", _on_session_finalize)
     ctx.register_hook("on_session_end", _on_session_end)
+    # The authoritative removal trigger: fired by upstream session retention
+    # after a committed delete, prune or deliberate archive. Auto-archive fires
+    # nothing; reconcile's state.db read is its safety net.
+    ctx.register_hook("on_session_delete", _on_session_delete)
     # The host's dedicated subagent lifecycle hooks. NOT on_session_end: that
     # one fires when a session is finalized and carries no parent/child
     # relationship, so it cannot tell the parent which workspace its child

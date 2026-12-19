@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import importlib
 import subprocess
+from pathlib import Path
 
 import pytest
 from plugin_loader import PLUGIN, STORE, TOOLS
@@ -461,8 +462,10 @@ def test_a_skipped_git_worktree_is_bucketed_as_skipped(tmp_path, monkeypatch):
 # ── F15: gc_apply - the only path that can retire a USER workspace ──────────
 
 
-def _user_workspace(tmp_path, monkeypatch, *, slug="my-work", sessions=("sid-1",)):
-    """A USER workspace (no ``child:`` purpose) with a record."""
+def _user_workspace(
+    tmp_path, monkeypatch, *, slug="my-work", sessions=("sid-1",), purpose=""
+):
+    """A workspace record with a caller-chosen purpose ("" = a USER tree)."""
     root = tmp_path / "repos" / ".workspaces" / "demo"
     ws = root / slug
     ws.mkdir(parents=True)
@@ -473,7 +476,7 @@ def _user_workspace(tmp_path, monkeypatch, *, slug="my-work", sessions=("sid-1",
             "slug": slug,
             "path": str(ws),
             "vcs": "jj",
-            "purpose": "",
+            "purpose": purpose,
             "sessions": list(sessions),
             "created_at": "2020-01-01T00:00:00",
         },
@@ -498,16 +501,13 @@ def _user_workspace(tmp_path, monkeypatch, *, slug="my-work", sessions=("sid-1",
     return ws
 
 
-def test_gc_apply_retires_a_clean_ended_user_workspace(tmp_path, monkeypatch):
-    """A finished, clean, pushed, PR-free user workspace is retired.
+def test_gc_apply_never_retires_a_user_workspace(tmp_path, monkeypatch):
+    """A finished, clean, pushed, PR-free USER workspace is NEVER retired.
 
-    Prevents: ``gc_apply()`` - the only path that can retire a USER
-    workspace - shipping with NO test coverage at all. It is the most
-    dangerous function in the plugin: it deletes a human's tree.
-
-    WHY the retirement is safe here: the session ended, the tree is
-    clean, the commits are pushed, and there is no open PR on the
-    branch - so nothing is lost by retiring it.
+    DES/architecture.md: gc is not an authoritative trigger for main
+    sessions. Only on_session_delete / an explicit retire may remove a
+    main-session tree, so an ended stamp alone must never feed gc -
+    that is exactly the mass-stamper failure mode.
     """
     ws = _user_workspace(tmp_path, monkeypatch)
     STORE.write_state(
@@ -527,9 +527,9 @@ def test_gc_apply_retires_a_clean_ended_user_workspace(tmp_path, monkeypatch):
 
     done = STORE.gc_apply()
 
-    assert done, "nothing was retired"
-    assert not ws.exists(), "the retired workspace is still on disk"
-    assert STORE.db.read_workspace(str(ws)) is None, "the record was not deleted"
+    assert done == [], "gc retired a USER workspace"
+    assert ws.exists(), "gc deleted a user tree from disk"
+    assert STORE.db.read_workspace(str(ws)) is not None, "gc deleted the user record"
 
 
 def test_gc_apply_refuses_an_unpushed_user_workspace(tmp_path, monkeypatch):
@@ -608,8 +608,14 @@ def test_gc_apply_keeps_going_when_one_retirement_explodes(tmp_path, monkeypatch
     that may retire a USER workspace. A sweep that dies halfway leaves
     exactly the stale trees the sweep exists to remove.
     """
-    first = _user_workspace(tmp_path, monkeypatch, slug="aaa-work", sessions=("sid-a",))
-    second = _user_workspace(tmp_path, monkeypatch, slug="bbb-work", sessions=("sid-b",))
+    # Children only: per DES/architecture.md gc may never retire a
+    # main-session tree, but the sweep-resilience contract stays the same.
+    first = _user_workspace(
+        tmp_path, monkeypatch, slug="aaa-work", sessions=("sid-a",), purpose="child:sa"
+    )
+    second = _user_workspace(
+        tmp_path, monkeypatch, slug="bbb-work", sessions=("sid-b",), purpose="child:sa"
+    )
     for sid, ws in (("sid-a", first), ("sid-b", second)):
         STORE.write_state(
             sid,
@@ -626,19 +632,20 @@ def test_gc_apply_keeps_going_when_one_retirement_explodes(tmp_path, monkeypatch
     monkeypatch.setattr(STORE, "unpushed_commits", lambda path: False)
     monkeypatch.setattr(STORE, "_workspace_branches", lambda path: ["feature/x"])
 
-    real_retire = STORE.retire
+    reclaimed = []
 
-    def _exploding_retire(slug, **kwargs):
-        if slug == first.name:
+    def _exploding_reclaim(path):
+        if Path(path).name == first.name:
             raise RuntimeError("the disk caught fire")
-        return real_retire(slug, **kwargs)
+        reclaimed.append(str(path))
+        return {"ok": True, "detail": "reclaimed"}
 
-    monkeypatch.setattr(STORE, "retire", _exploding_retire)
+    monkeypatch.setattr(STORE, "reclaim_child_workspace", _exploding_reclaim)
 
     done = STORE.gc_apply()
 
     assert first.exists(), "the failing workspace was retired anyway"
-    assert not second.exists(), (
+    assert reclaimed == [str(second)], (
         "the sweep stopped at the first failure - the workspace after it was never retired"
     )
     assert done, done

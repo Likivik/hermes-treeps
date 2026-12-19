@@ -613,6 +613,31 @@ CHILD_PURPOSE_TAG = "child"
 CHILD_TTL_DAYS = 14
 
 
+def is_child_purpose(purpose: Any) -> bool:
+    """True for both child markers: the new ``child`` tag and the legacy prefix."""
+    text = str(purpose or "")
+    return text == CHILD_PURPOSE_TAG or text.startswith(CHILD_PURPOSE_PREFIX)
+
+
+def workspace_creator(record: Any) -> str:
+    """The session that created a workspace, or "" when it cannot be proven.
+
+    Fail-closed: a record with no explicit creator and more than one bound
+    session has no single provable owner, and a removal trigger must never
+    guess (DES/architecture.md: one worktree, one session, forever).
+    """
+    if not isinstance(record, dict):
+        return ""
+    for key in ("creator", "created_by", "created_by_session"):
+        value = record.get(key)
+        if value:
+            return str(value)
+    sessions = [str(s) for s in (record.get("sessions") or []) if s]
+    if len(sessions) == 1:
+        return sessions[0]
+    return ""
+
+
 def find_workspace(slug: str) -> Path:
     """Locate a workspace by slug, refusing anything that could escape the root.
 

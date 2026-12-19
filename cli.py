@@ -146,7 +146,7 @@ def _cli_ws_forget(args) -> int:
 
     path = Path(str(record.get("path") or ""))
     purpose = str(record.get("purpose") or "")
-    is_child = purpose.startswith(store.CHILD_PURPOSE_PREFIX)
+    is_child = store.is_child_purpose(purpose)
 
     # (2) liveness: the same check the reclamation primitive uses - a LIVE
     # session bound to (or pinned at) the tree. A record whose tree is
