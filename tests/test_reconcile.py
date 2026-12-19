@@ -86,3 +86,56 @@ def test_binding_drift_excludes_chat_rows_and_splits_dead_paths(tmp_path, monkey
     assert "chat-1" not in ids, "a chat row never claimed a workspace"
     assert {"orphan-dead", "orphan-live"} <= ids
     assert [b["session_id"] for b in found["dead_binding_path"]] == ["orphan-dead"]
+
+
+def test_external_bindings_get_their_own_drift_classes(tmp_path, monkeypatch):
+    """External bindings never had a workspaces row; they are not orphans."""
+    live = tmp_path / "ext-live"
+    live.mkdir()
+    abandoned = tmp_path / "ext-abandoned"
+    abandoned.mkdir()
+    missing = tmp_path / "ext-missing"
+    monkeypatch.setattr(STORE, "list_workspaces", lambda: [])
+    REC.db.write_binding(
+        "ext-live-1",
+        {"mode": "external", "repo": "ext-live", "slug": "ext-live", "path": str(live)},
+    )
+    REC.db.write_binding(
+        "ext-abandoned-1",
+        {
+            "mode": "external", "repo": "ext-abandoned", "slug": "ext-abandoned",
+            "path": str(abandoned), "session_ended_at": "2026-12-01T00:00:00",
+        },
+    )
+    REC.db.write_binding(
+        "ext-missing-1",
+        {"mode": "external", "repo": "ext-missing", "slug": "ext-missing", "path": str(missing)},
+    )
+
+    found = REC.drift()
+
+    assert "orphan_binding" not in found
+    assert "dead_binding_path" not in found
+    assert [f["session_id"] for f in found["external_dir_abandoned"]] == ["ext-abandoned-1"]
+    assert [f["session_id"] for f in found["external_dir_missing"]] == ["ext-missing-1"]
+    assert all(f["path"] != str(live) for items in found.values() for f in items)
+
+
+def test_external_dir_with_a_live_binding_is_not_abandoned(tmp_path, monkeypatch):
+    """A directory is abandoned only when every session bound to it has ended."""
+    ext = tmp_path / "shared-ext"
+    ext.mkdir()
+    monkeypatch.setattr(STORE, "list_workspaces", lambda: [])
+    REC.db.write_binding(
+        "ext-ended",
+        {
+            "mode": "external", "repo": "shared-ext", "slug": "shared-ext",
+            "path": str(ext), "session_ended_at": "2026-12-01T00:00:00",
+        },
+    )
+    REC.db.write_binding(
+        "ext-live",
+        {"mode": "external", "repo": "shared-ext", "slug": "shared-ext", "path": str(ext)},
+    )
+
+    assert REC.drift() == {}
