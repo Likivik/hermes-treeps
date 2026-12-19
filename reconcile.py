@@ -45,21 +45,52 @@ def drift() -> dict[str, list[dict[str, Any]]]:
         # directory was deleted and refilled with a different repository).
         "repo_name_ambiguous": [],
         "repo_id_mismatch": [],
+        # Teardown / dirty holds persisted on the workspace row.
+        "worktree_dirty_hold": [],
+        "worktree_teardown_hold": [],
     }
+
+    seen_paths: set[str] = set()
+
+    def _add_holds(name: dict[str, Any], record: dict[str, Any]) -> None:
+        for key, finding in (
+            ("dirty_hold", "worktree_dirty_hold"),
+            ("teardown_hold", "worktree_teardown_hold"),
+        ):
+            marker = record.get(key)
+            if not marker:
+                continue
+            reason = marker.get("reason") if isinstance(marker, dict) else str(marker)
+            out[finding].append({**name, "reason": reason or key})
 
     for item in store.list_workspaces():
         record = item.get("record") or {}
         path = Path(str(item.get("path") or ""))
+        seen_paths.add(str(path))
         name = {"repo": item.get("repo"), "slug": item.get("slug"), "path": str(path)}
         if record and not path.exists():
             out["missing_tree"].append({**name, "reason": "record without a tree"})
         if not record and path.exists():
             out["unrecorded_tree"].append({**name, "reason": "tree without a record"})
+        _add_holds(name, record)
         # A child the host still holds a live resume pin for must never be
         # reclaimed on age alone - the host intends to continue it.
         purpose = str(record.get("purpose") or "")
         if purpose.startswith(store.CHILD_PURPOSE_PREFIX) and hostapi.is_pinned_child(str(path)):
             out["pinned_child"].append({**name, "reason": "host resume pin is active"})
+
+    # A hold whose tree is already gone is invisible to the disk walk above;
+    # the database row still carries the marker and must be reported.
+    try:
+        db_records = db.all_workspaces()
+    except Exception:
+        db_records = []
+    for record in db_records:
+        path = str(record.get("path") or "")
+        if path in seen_paths:
+            continue
+        name = {"repo": record.get("repo"), "slug": record.get("slug"), "path": path}
+        _add_holds(name, record)
 
     for row in _dead_capacity_rows():
         out["dead_capacity_row"].append(row)

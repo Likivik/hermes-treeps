@@ -81,6 +81,7 @@ def _retire_checked(
             "refusing to retire: open PRs " + ", ".join(f"#{p['number']}" for p in live)
         )
     if store.dirty(ws) and not skip_hard:
+        _stamp_hold(ws, record, "dirty_hold", "uncommitted changes in the workspace")
         raise WorkspaceError("refusing to retire: uncommitted changes in the workspace")
     if not skip_hard:
         from . import lifecycle as _lifecycle
@@ -116,7 +117,6 @@ def _retire_checked(
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     target = archive / f"{record.get('repo', ws.parent.name)}-{slug}-{stamp}.json"
     target.write_text(json.dumps({"record": record, "retired_at": stamp}, indent=2, sort_keys=True))
-    vcs_kind = record.get("vcs", "jj")
     # WHY the repo is resolved from the record and not from `parent`:
     # `parent` is <root>/<repo>, which is NOT a jj/git root, so `jj workspace
     # forget` run there always failed - and its returncode was ignored, so the
@@ -125,16 +125,11 @@ def _retire_checked(
     # cleanup there, and CHECK the returncode: a failed forget leaves a stale
     # workspace entry behind, which must not be silent.
     repo = _source_repo(record, ws)
-    if repo is not None:
-        try:
-            _vcs.forget_workspace(repo, slug, ws, vcs=vcs_kind)
-        except WorkspaceError as exc:
-            raise WorkspaceError(f"refusing to retire {slug}: {exc}") from exc
-    # No `rm -rf`: the path was validated by store.find_workspace() (slug shape +
-    # resolved-inside-root), and shutil.rmtree on that exact path deletes the
-    # tree without a shell in between. `rm -rf` on an unvalidated path is how
-    # a traversal bug becomes a data-loss bug.
-    shutil.rmtree(ws, ignore_errors=True)
+    try:
+        _teardown_tree(ws, str(record.get("slug") or slug), record, repo)
+    except WorkspaceError as exc:
+        _stamp_hold(ws, record, "teardown_hold", str(exc))
+        raise WorkspaceError(f"refusing to retire {slug}: {exc}") from exc
     db.delete_workspace(
         str(record.get("repo") or ""), str(record.get("slug") or slug), include_bindings=True
     )
@@ -176,6 +171,67 @@ RECLAIM_REFUSED_PRIMARY = "primary_workspace"
 RECLAIM_REFUSED_IN_USE = "live_session_pinned"
 RECLAIM_SKIPPED_GIT_WORKTREE = "skipped_git_worktree"
 RECLAIM_REFUSED_MISSING = "workspace_missing"
+RECLAIM_HELD_DIRTY = "worktree_dirty_hold"
+
+
+def _stamp_hold(ws: Path, record: dict[str, Any], key: str, reason: str) -> dict[str, Any]:
+    """Persist a hold marker on the workspace row for the reconciler.
+
+    The row is kept (never deleted on a hold) and the marker travels in the
+    row's ``extra`` JSON, so ``reconcile.drift()`` can report it as drift
+    without a new table.
+    """
+    updated = dict(record)
+    updated[key] = {"reason": reason, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    try:
+        store.write_record(ws, updated)
+    except Exception as exc:
+        logger.warning("could not record %s on %s: %s", key, ws, exc)
+    return updated
+
+
+def _teardown_tree(ws: Path, slug: str, record: dict[str, Any], repo: Path | None) -> None:
+    """Remove a workspace through its VCS and delete its session-local branch.
+
+    WHY not ``shutil.rmtree`` alone: removing a worktree by hand leaves debris
+    in the parent repo - git worktree metadata and the session's branch.
+    Partial failure raises ``WorkspaceError``; the caller holds the tree and
+    row and records drift instead of deleting rows.
+    """
+    if repo is None:
+        raise WorkspaceError("the source repo of this workspace could not be found")
+    if jjlayout.is_jj_workspace(ws):
+        kind = _vcs.JJS
+    elif (ws / ".git").exists():
+        kind = _vcs.GIT
+    else:
+        # No checkout marker at all: with ordinary retire the dirty guard
+        # already held it. ultraforce still refuses to guess the VCS unless
+        # the record names one.
+        recorded = str(record.get("vcs") or "").lower()
+        if recorded not in (_vcs.JJS, _vcs.GIT):
+            raise WorkspaceError(f"{ws} is neither a jj nor a git checkout")
+        kind = recorded
+    branches: set[str] = set()
+    if jjlayout.is_jj_workspace(ws) or (ws / ".git").exists():
+        trunk = _vcs.trunk_bookmark()
+        branches = {b for b in _vcs.local_branches(ws) if b and b != trunk}
+    _vcs.forget_workspace(repo, slug, ws, vcs=kind)
+    if kind == _vcs.JJS and _jj_workspace_registered(repo, slug):
+        raise WorkspaceError(f"{slug} is still registered in the jj store of {repo}")
+    if kind == _vcs.JJS and ws.exists():
+        # jj workspace forget leaves the directory on disk. Removing it is
+        # part of the teardown, and a failure here is a partial teardown.
+        try:
+            shutil.rmtree(ws)
+        except Exception as exc:
+            raise WorkspaceError(f"removing {ws} after unregistering failed: {exc}") from exc
+    if ws.exists():
+        # git worktree remove failed to take the directory - never fall back
+        # to an unchecked rmtree; hold instead.
+        raise WorkspaceError(f"{ws} still exists after the vcs removal")
+    for branch in sorted(branches):
+        _vcs.delete_branch(repo, branch, kind)
 
 
 def _jj_snapshot_commit_id(workspace: Path) -> str:
@@ -545,59 +601,70 @@ def reclaim_child_workspace(
 
     was_dirty = bool(store.dirty(ws))
     out["was_dirty"] = was_dirty
+    is_jj_ws = jjlayout.is_jj_workspace(ws)
 
     if dry_run:
         out.update(
             {
                 "ok": True,
                 "detail": (
-                    "would remove the jj workspace and record the snapshot commit"
-                    + (" (the tree is dirty, so the work would be snapshotted)" if was_dirty else "")
+                    "would hold the dirty tree (worktree_dirty_hold) instead of removing it"
+                    if was_dirty
+                    else "would remove the jj workspace"
                 ),
             }
         )
         return out
 
-    # ── (e) remove the workspace, snapshotting the work ──────────────────
-    # WHY remove for a DIRTY workspace: `jj workspace remove` snapshots the
-    # working copy into a commit in the shared store, so the uncommitted
-    # work survives the removal as a commit. `jj workspace forget` does
-    # NOT snapshot - it would delete the tree and lose the work.
+    # ── (e) the dirty guard: HOLD, never delete unsaved work ─────────────
+    # A tree that is dirty - tracked changes, untracked non-ignored files, a
+    # broken check, or a directory that is no vcs checkout at all - is held
+    # and reported. The old path snapshotted and deleted it, relying on jj's
+    # snapshot; the policy is fail-closed, so removal waits for the user.
+    if was_dirty:
+        detail = (
+            "the tree has unsaved work or is not a vcs checkout - held, not deleted "
+            "(worktree_dirty_hold)"
+        )
+        _stamp_hold(ws, record, "dirty_hold", detail)
+        out.update({"reason": RECLAIM_HELD_DIRTY, "detail": detail})
+        return out
+
+    # ── (f) remove the workspace through its VCS ─────────────────────────
+    # A clean jj workspace has nothing to snapshot: `jj workspace forget`
+    # unregisters it, then the directory is removed with checked rmtree.
+    # A plain directory is held above by the dirty guard; if one gets here
+    # anyway, refuse rather than rmtree it unchecked.
     snapshot_commit_id = ""
-    if jjlayout.is_jj_workspace(ws):
-        if was_dirty and snapshot:
-            # Read the commit id BEFORE the removal: the working-copy commit
-            # is the one that holds the work, and the removal rewrites it
-            # in place (the id does not change).
-            snapshot_commit_id = store._jj_snapshot_commit_id(ws)
-            ok, why = store._jj_workspace_remove(repo, out["slug"])
-            if not ok:
+    if is_jj_ws:
+        ok, why = store._jj_workspace_forget(repo, out["slug"])
+        if not ok:
+            out.update(
+                {
+                    "reason": "jj_workspace_forget_failed",
+                    "detail": f"jj workspace forget failed: {why}",
+                }
+            )
+            return out
+        if ws.exists():
+            try:
+                shutil.rmtree(ws)
+            except Exception as exc:
                 out.update(
                     {
-                        "reason": "jj_workspace_remove_failed",
-                        "detail": f"jj workspace remove failed: {why}",
+                        "reason": "removal_failed",
+                        "detail": f"removing {ws} failed: {exc}",
                     }
                 )
                 return out
-        else:
-            # A CLEAN workspace has nothing to snapshot. `jj workspace
-            # forget` is the right command: it unregisters the workspace
-            # from the store, and the tree is deleted below.
-            ok, why = store._jj_workspace_forget(repo, out["slug"])
-            if not ok:
-                out.update(
-                    {
-                        "reason": "jj_workspace_forget_failed",
-                        "detail": f"jj workspace forget failed: {why}",
-                    }
-                )
-                return out
-            if ws.exists():
-                shutil.rmtree(ws, ignore_errors=True)
     else:
-        # A plain directory that is not a jj workspace and not a git
-        # worktree: nothing to unregister, just the tree.
-        shutil.rmtree(ws, ignore_errors=True)
+        out.update(
+            {
+                "reason": RECLAIM_HELD_DIRTY,
+                "detail": f"{ws} is not a jj workspace or git worktree - held, not deleted",
+            }
+        )
+        return out
 
     # The workspace must be GONE FROM THE STORE, not just from the disk.
     # WHY this check: jj's "No such workspace" is a warning that exits 0,
@@ -607,7 +674,7 @@ def reclaim_child_workspace(
     # not exist. Removing the tree while leaving the registration behind
     # is exactly the "stale workspace" the whole bookkeeping exists to
     # avoid.
-    if jjlayout.is_jj_workspace(ws) and store._jj_workspace_registered(repo, out["slug"]):
+    if is_jj_ws and store._jj_workspace_registered(repo, out["slug"]):
         out.update(
             {
                 "reason": "jj_workspace_still_registered",
@@ -619,11 +686,9 @@ def reclaim_child_workspace(
         )
         return out
 
-    # The tree is gone (jj removed it, or we did). Make sure - a failed
-    # removal that left the directory behind would make the NEXT claim
-    # ("the workspace is reclaimed") a lie.
-    if ws.exists():
-        shutil.rmtree(ws, ignore_errors=True)
+    # The tree is gone (we removed it). Make sure - a failed removal that
+    # left the directory behind would make the NEXT claim ("the workspace
+    # is reclaimed") a lie. Never retry with an unchecked rmtree: hold.
     if ws.exists():
         out.update(
             {
