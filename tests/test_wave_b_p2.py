@@ -231,30 +231,23 @@ def test_the_heartbeat_rate_limit_still_applies():
 # ── F6: a slug collision does not hard-block the child ──────────────────────
 
 
-def test_a_child_slug_collision_gets_its_own_workspace(tmp_path, monkeypatch):
-    """Two children whose ids share the last 6 characters both get a tree.
+def test_two_children_sharing_the_id_suffix_get_distinct_full_id_workspaces(tmp_path, monkeypatch):
+    """Two children whose ids share the last 6 characters get distinct trees.
 
-    Prevents: the child being hard-blocked. The slug suffix is the last
-    6 characters of the child session id - 24 bits of entropy, and the
-    ids are the host's, not ours. A collision made ``store.create()``
-    raise "already exists", the child's workspace creation failed, and
-    the gate blocked the child from doing anything at all.
-
-    The fix: a taken slug is a name to be disambiguated, not an error.
-    The suffix grows (``-2``, ``-3``, ...) until a free slug is found,
-    and the child is bound to THAT one.
+    Full-id naming makes collisions impossible by construction: each child
+    mints ``<repo>-<full child session id>``, never a 6-char suffix that
+    needs a ``-2``/``-3`` disambiguation loop.
     """
     repo = tmp_path / "repo"
     repo.mkdir()
     monkeypatch.setattr(STORE, "find_repo", lambda name: repo)
     monkeypatch.setattr(STORE, "is_jj", lambda path: True)
+    monkeypatch.setattr(CHILDSPACE.vcs, "working_copy_commit", lambda ws: "cafebabe")
 
     created: list[str] = []
 
     def _fake_create(repo_name, slug, purpose="", **kwargs):
         created.append(slug)
-        if slug == "parent-ws-child-abc123":
-            raise STORE.WorkspaceError(f"{slug} already exists")
         path = tmp_path / "ws" / slug
         path.mkdir(parents=True, exist_ok=True)
         STORE.write_record(
@@ -285,25 +278,22 @@ def test_a_child_slug_collision_gets_its_own_workspace(tmp_path, monkeypatch):
         "session_id": "parent-1",
     }
 
-    out = CHILDSPACE.ensure_child_workspace("child-session-abc123", parent_state)
+    one = CHILDSPACE.ensure_child_workspace("child-session-abc123", parent_state)
+    two = CHILDSPACE.ensure_child_workspace("child-other-abc123", parent_state)
 
-    assert out["ok"] is True, out
-    assert out["slug"] == "parent-ws-child-abc123-2", out
-    assert created == ["parent-ws-child-abc123", "parent-ws-child-abc123-2"], created
+    assert one["ok"] is True and two["ok"] is True, (one, two)
+    assert one["slug"] == "demo-child-session-abc123", one
+    assert two["slug"] == "demo-child-other-abc123", two
+    assert created == ["demo-child-session-abc123", "demo-child-other-abc123"], created
 
 
-def test_a_child_slug_collision_binds_to_the_disambiguated_slug(tmp_path, monkeypatch):
-    """The child is BOUND to the slug that was actually created.
-
-    Prevents: the disambiguation creating a workspace and the child
-    still being pointed at the taken one - the child would then work in
-    a tree that belongs to somebody else, which is the collision this
-    whole feature exists to prevent.
-    """
+def test_a_child_is_bound_to_its_minted_full_id_slug(tmp_path, monkeypatch):
+    """The child is BOUND to the exact slug that was created."""
     repo = tmp_path / "repo"
     repo.mkdir()
     monkeypatch.setattr(STORE, "find_repo", lambda name: repo)
     monkeypatch.setattr(STORE, "is_jj", lambda path: True)
+    monkeypatch.setattr(CHILDSPACE.vcs, "working_copy_commit", lambda ws: "cafebabe")
 
     def _fake_create(repo_name, slug, purpose="", **kwargs):
         path = tmp_path / "ws" / slug
@@ -339,7 +329,7 @@ def test_a_child_slug_collision_binds_to_the_disambiguated_slug(tmp_path, monkey
 
     assert out["ok"] is True, out
     assert bound, "the child was never bound"
-    assert "parent-ws-child-abc123" in bound[0], bound
+    assert "demo-child-session-abc123" in bound[0], bound
 
 
 # ── F9 / F10: the ws_new tool schema and the injected prompt ───────────────
@@ -352,19 +342,16 @@ def _ws_new_schema():
     raise AssertionError("ws_new is not registered")
 
 
-def test_the_ws_new_schema_does_not_require_a_slug():
-    """``slug`` is optional: the code defaults it.
+def test_the_ws_new_schema_has_no_slug_property():
+    """``slug`` is not an API surface: names are minted, not supplied.
 
-    Prevents: the tool rejecting the call the plugin's own prompt tells
-    the agent to make. The schema listed ``slug`` in ``required`` while
-    the handler derives it from the session id - so a well-formed call
-    was rejected by the schema validator before the handler ever ran.
+    A caller-supplied slug is refused by the handler and absent from the
+    tool schema - there is no way to name a tree yourself.
     """
     schema = _ws_new_schema()
     params = schema["parameters"]
     assert "slug" not in params.get("required", []), schema
-    assert "slug" in params["properties"], schema
-    assert "defaults to" in params["properties"]["slug"]["description"], schema
+    assert "slug" not in params["properties"], schema
 
 
 # ── F11: the repo_roots deprecation hint tells the truth ────────────────────

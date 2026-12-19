@@ -146,16 +146,18 @@ def _forced_child_shape(sid: str) -> tuple[str, str]:
         return "", ""
     purpose = f"{store.CHILD_PURPOSE_PREFIX}{parent_session_id}"
     # The slug shape matches childspace.ensure_child_workspace exactly:
-    # "<parent slug>-child-<last 6 of the child session id>", sanitised.
-    parent_slug = ""
+    # "<repo>-<full child session id>" (the doc's strict minted naming).
+    parent_state = {}
     try:
         parent_state = store.read_state(parent_session_id) or {}
-        parent_slug = str(parent_state.get("slug") or "")
     except Exception:
         logger.debug("could not read the parent's binding for %s", parent_session_id, exc_info=True)
-    raw_slug = f"{parent_slug}-child-{str(sid)[-6:]}" if parent_slug else f"child-{str(sid)[-6:]}"
-    slug = store.sanitize_slug(raw_slug)
-    if not slug:
+    repo_name = str(parent_state.get("repo") or "")
+    if not repo_name:
+        return "", ""
+    try:
+        slug = store.minted_slug(repo_name, sid)
+    except Exception:
         return "", ""
     return purpose, slug
 

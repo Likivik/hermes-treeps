@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 PLUGIN_NAME = "hermes-treeps"
 DB_FILENAME = "data.db"
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # One lock for every multi-statement write. It is NEVER held across a
 # subprocess call: those can take seconds, and a lock held that long would
@@ -101,6 +101,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     path        TEXT NOT NULL DEFAULT '',
     vcs         TEXT NOT NULL DEFAULT 'jj',
     purpose     TEXT NOT NULL DEFAULT '',
+    creator     TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL DEFAULT '',
     last_synced TEXT,
     extra       TEXT NOT NULL DEFAULT '{}',
@@ -256,6 +257,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     path        TEXT NOT NULL DEFAULT '',
     vcs         TEXT NOT NULL DEFAULT 'jj',
     purpose     TEXT NOT NULL DEFAULT '',
+    creator     TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL DEFAULT '',
     last_synced TEXT,
     extra       TEXT NOT NULL DEFAULT '{}',
@@ -514,6 +516,13 @@ V5_COLUMNS = (
     ("bindings", "repo_id", "TEXT NOT NULL DEFAULT ''"),
 )
 
+# v6: creator-forever ownership on the workspace row. Set at creation for a
+# minted tree; the bind path refuses any other session. Additive ADD COLUMN
+# runs unconditionally on every open (same reasoning as V5_COLUMNS).
+V6_COLUMNS = (
+    ("workspaces", "creator", "TEXT NOT NULL DEFAULT ''"),
+)
+
 # The keys of a session record that get their own column. Everything else a
 # caller stored (e.g. ``not_a_repo``) rides along in ``extra``.
 # NOTE: parent_session_id is deliberately NOT here. The edge lives in
@@ -526,7 +535,7 @@ BINDING_COLUMNS = (
 )
 
 # The keys of a workspace record that get their own column.
-WORKSPACE_COLUMNS = ("repo", "slug", "path", "vcs", "purpose", "created_at", "last_synced")
+WORKSPACE_COLUMNS = ("repo", "slug", "path", "vcs", "purpose", "creator", "created_at", "last_synced")
 
 
 # ── where the database lives ─────────────────────────────────────────────────
@@ -744,7 +753,7 @@ def _add_missing_columns(conn: sqlite3.Connection) -> None:
     stop the others from being added, and a database that cannot be altered
     must still open.
     """
-    for table, column, decl in V5_COLUMNS:
+    for table, column, decl in (*V5_COLUMNS, *V6_COLUMNS):
         try:
             cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
         except Exception:
@@ -1656,6 +1665,7 @@ def _workspace_row_to_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[s
         "path": row["path"],
         "vcs": row["vcs"],
         "purpose": row["purpose"],
+        "creator": row["creator"],
         "created_at": row["created_at"],
         "last_synced": row["last_synced"],
     }
@@ -1689,8 +1699,8 @@ def write_workspace(record: dict[str, Any], path: str | Path | None = None) -> N
     sessions = [str(s) for s in (record.get("sessions") or [])]
     with transaction() as conn:
         conn.execute(
-            "INSERT INTO workspaces(repo, slug, path, vcs, purpose, created_at, last_synced, extra)"
-            " VALUES(?,?,?,?,?,?,?,?)"
+            "INSERT INTO workspaces(repo, slug, path, vcs, purpose, creator, created_at, last_synced, extra)"
+            " VALUES(?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(repo, slug) DO UPDATE SET path=excluded.path, vcs=excluded.vcs,"
             " purpose=excluded.purpose, created_at=excluded.created_at,"
             " last_synced=excluded.last_synced, extra=excluded.extra",
@@ -1700,6 +1710,7 @@ def write_workspace(record: dict[str, Any], path: str | Path | None = None) -> N
                 where,
                 str(record.get("vcs") or "jj"),
                 str(record.get("purpose") or ""),
+                str(record.get("creator") or ""),
                 str(record.get("created_at") or ""),
                 record.get("last_synced"),
                 json.dumps(extra, sort_keys=True),

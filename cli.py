@@ -18,7 +18,7 @@ def _register_cli(subparser) -> None:
 
     p_new = sub.add_parser("new", help="create a workspace + session record")
     p_new.add_argument("repo")
-    p_new.add_argument("slug")
+    p_new.add_argument("session_id", help="creating session id; the name is minted as <repo>-<session id>")
     p_new.add_argument("--purpose", default="")
 
     sub.add_parser("list", help="list workspaces and their records")
@@ -216,7 +216,8 @@ def _cli(args) -> int:
     action = getattr(args, "ws_action", "list") or "list"
     try:
         if action == "new":
-            record = store.create(args.repo, args.slug, purpose=args.purpose)
+            minted = store.minted_slug(args.repo, args.session_id)
+            record = store.create(args.repo, minted, purpose=args.purpose, session_id=args.session_id)
             print(record["path"])
             return 0
         if action == "list":
