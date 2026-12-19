@@ -268,3 +268,57 @@ def test_prepare_copies_into_a_jj_workspace(tmp_path, monkeypatch):
     subprocess.run(["jj", "workspace", "add", str(ws)], cwd=repo, check=True, capture_output=True)
     out = PREPARE.run_prepare(repo, ws, _settings())
     assert out["copied"] == [".env"], out
+
+
+# ── ignored files: report, never copy (TODO 17) ──────────────────────────────
+
+
+def _git_repo_with_ignored_env(tmp_path: Path, monkeypatch):
+    """A source repo that ignores .env, and a git workspace that ignores .env."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / ".gitignore").write_text(".env\n")
+    (repo / ".env").write_text("TOKEN=secret\n")
+    monkeypatch.setattr(STORE, "repo_dir", lambda: tmp_path)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    subprocess.run(["git", "init", "-q", str(ws)], check=True)
+    (ws / ".gitignore").write_text(".env\n")
+    return repo, ws
+
+
+def test_prepare_does_not_copy_gitignored_files_by_default(tmp_path, monkeypatch):
+    """The default is NO copying: ignored files are reported, not propagated."""
+    repo, ws = _git_repo_with_ignored_env(tmp_path, monkeypatch)
+    out = PREPARE.run_prepare(repo, ws, {})
+    assert out["ok"] is True, out
+    assert out["copied"] == [], out
+    assert not (ws / ".env").exists(), "a gitignored .env was copied by default"
+    assert out["ignored_files"] == [".env"], out
+
+
+def test_prepare_reports_gitignored_files_present_in_the_source_repo(tmp_path, monkeypatch):
+    """The creation result names what did NOT propagate into the workspace."""
+    repo, ws = _git_repo_with_ignored_env(tmp_path, monkeypatch)
+    out = PREPARE.run_prepare(repo, ws, _settings(prepare_files=[]))
+    assert out["ok"] is True, out
+    assert out["ignored_files"] == [".env"], out
+
+
+def test_with_prepare_exposes_ignored_files_on_the_creation_result(monkeypatch):
+    """ws_new's result carries ignored_files so the caller sees what was left behind."""
+    monkeypatch.setattr(
+        PREPARE,
+        "prepare_for_new",
+        lambda repo, ws: {
+            "ok": True,
+            "copied": [],
+            "skipped": [],
+            "ignored_files": [".env"],
+            "command": {"ran": False, "exit_code": None, "output_tail": ""},
+            "duration_s": 0.1,
+        },
+    )
+    out = PREPARE.with_prepare({"ok": True, "path": "/ws/x"}, "repo", "/ws/x")
+    assert out["ignored_files"] == [".env"], out

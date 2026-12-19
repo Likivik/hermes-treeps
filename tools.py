@@ -1,4 +1,4 @@
-"""The workspace tools: ws_new / ws_chatting / ws_rename / ws_status / ws_doctor.
+"""The workspace tools: ws_new / ws_chatting / ws_status / ws_doctor.
 
 Pure code motion out of ``__init__.py``. The tool schemas, the tool handlers
 and the remote-catalogue helpers live here.
@@ -66,18 +66,6 @@ def _ws_tools() -> tuple[tuple[str, dict[str, Any], Any], ...]:
             "properties": {"title": {"type": "string", "description": "the session title the user gave"}},
         },
     }
-    rename_schema = {
-        "name": "ws_rename",
-        "description": "Rename this session's workspace (moves the directory, fixes records). Use when the user gives a title after a picker tap.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "new_slug": {"type": "string", "description": "new name, lowercase"},
-                "slug": {"type": "string", "description": "workspace to rename; defaults to this session's"},
-            },
-            "required": ["new_slug"],
-        },
-    }
     status_schema = {
         "name": "ws_status",
         "description": "Show this session's workspace binding and every workspace under the root.",
@@ -101,7 +89,6 @@ def _ws_tools() -> tuple[tuple[str, dict[str, Any], Any], ...]:
     return (
         ("ws_new", new_schema, _tool_new),
         ("ws_chatting", chat_schema, _tool_chatting),
-        ("ws_rename", rename_schema, _tool_rename),
         ("ws_status", status_schema, _tool_status),
         ("ws_doctor", doctor_schema, _tool_doctor),
     )
@@ -371,22 +358,6 @@ def _requested_key(args: dict[str, Any], repo: str, slug: str) -> tuple[str, str
             pass
         return ("external", path)
     return (repo, store.sanitize_slug(slug))
-
-def _tool_rename(args: dict[str, Any], **kw: Any) -> str:
-    try:
-        sid = _session_id(kw)
-        slug = str(args.get("slug") or "").strip()
-        if not slug:
-            state = store.read_state(sid) or {}
-            slug = str(state.get("slug") or "")
-        if not slug:
-            return json.dumps({"ok": False, "error": "no workspace bound to this session"})
-        return json.dumps({"ok": True, "result": store.rename(slug, str(args.get("new_slug") or "").strip())})
-    except store.WorkspaceError as e:
-        return json.dumps({"ok": False, "error": str(e)})
-    except Exception as e:
-        logger.exception("ws_rename failed")
-        return json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"})
 
 def _tool_chatting(args: dict[str, Any], **kw: Any) -> str:
     try:

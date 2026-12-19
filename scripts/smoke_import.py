@@ -25,7 +25,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 # ws_prepare lives in prepare.py and is registered through prepare.register(ctx),
 # NOT through _ws_tools() - so the tool set is checked in two places below.
-EXPECTED_TOOLS = {"ws_new", "ws_chatting", "ws_rename", "ws_status", "ws_doctor"}
+EXPECTED_TOOLS = {"ws_new", "ws_chatting", "ws_status", "ws_doctor"}
 EXPECTED_REGISTERED_TOOLS = EXPECTED_TOOLS | {"ws_prepare"}
 
 
@@ -79,7 +79,7 @@ def main() -> int:
         f"prepare.register(ctx) registered {sorted(registered)}, ws_prepare missing"
     )
     # The other five are registered by the plugin's own register() from
-    # _ws_tools(); the manifest declares all six.
+    # _ws_tools(); the manifest declares all of them.
     assert tools | registered == EXPECTED_REGISTERED_TOOLS, (
         f"the plugin offers {sorted(tools | registered)}, "
         f"expected {sorted(EXPECTED_REGISTERED_TOOLS)}"

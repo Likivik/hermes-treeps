@@ -1713,31 +1713,6 @@ def write_workspace(record: dict[str, Any], path: str | Path | None = None) -> N
             )
 
 
-def rename_workspace(repo: str, old_slug: str, new_slug: str, new_path: str) -> None:
-    """Move a workspace row to a new slug AND path, in one transaction.
-
-    The primary key is ``(repo, slug)``, so a rename is a key change: the old
-    row has to go and the session rows have to move with it. Leaving the old
-    row behind would leave a stale workspace pointing at a path that no longer
-    exists, and leaving the session rows behind would keep the OLD workspace
-    claiming the session - which is exactly what retire() refuses forever.
-    """
-    with transaction() as conn:
-        row = conn.execute(
-            "SELECT path FROM workspaces WHERE repo=? AND slug=?", (repo, old_slug)
-        ).fetchone()
-        if row is None:
-            raise ValueError(f"no workspace {repo}/{old_slug} to rename")
-        conn.execute(
-            "UPDATE workspaces SET slug=?, path=? WHERE repo=? AND slug=?",
-            (new_slug, new_path, repo, old_slug),
-        )
-        conn.execute(
-            "UPDATE workspace_sessions SET slug=? WHERE repo=? AND slug=?",
-            (new_slug, repo, old_slug),
-        )
-
-
 def add_workspace_session(repo: str, slug: str, session_id: str) -> None:
     """Bind one session to a workspace. Idempotent, one transaction.
 
