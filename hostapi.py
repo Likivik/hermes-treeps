@@ -193,6 +193,37 @@ def is_pinned_child(path: str) -> bool:
     return False
 
 
+def gateway_session_states() -> dict[str, dict[str, Any]] | None:
+    """Read-only snapshot of the gateway's sessions table, or None if unreadable.
+
+    WHY read-only and fail-open: auto-archive is a silent flag flip upstream
+    (it fires no hook), so reconciliation is its only safety net; the plugin
+    must never write the gateway's database. None means "could not tell" and
+    the caller must report nothing rather than every binding as gone.
+    """
+    import sqlite3
+
+    from . import db as _db
+
+    try:
+        state = _db.hermes_home() / "state.db"
+        if not state.is_file():
+            return None
+        conn = sqlite3.connect(f"file:{state}?mode=ro", uri=True, timeout=5.0)
+        try:
+            rows = conn.execute("SELECT id, archived FROM sessions").fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        _log_once("state.db/sessions")
+        return None
+    return {
+        str(row[0]): {"archived": bool(row[1])}
+        for row in rows
+        if row and row[0]
+    }
+
+
 def register_idle_task(ctx: Any, name: str, *, interval_hours: int, min_idle_hours: int, fn: Any) -> bool:
     """Ask the host to run `fn` when the gateway is idle (hermes >= 0.23.2).
 

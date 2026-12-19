@@ -52,6 +52,12 @@ def drift() -> dict[str, list[dict[str, Any]]]:
         # Teardown / dirty holds persisted on the workspace row.
         "worktree_dirty_hold": [],
         "worktree_teardown_hold": [],
+        # Gateway-state drift (read-only state.db read): a binding whose
+        # session row is gone upstream (delete/prune missed its trigger), and
+        # an archived session whose workspace binding is still open (the
+        # auto-archive safety net - auto-archive fires no hook).
+        "binding_session_gone": [],
+        "binding_session_archived": [],
     }
 
     seen_paths: set[str] = set()
@@ -79,8 +85,7 @@ def drift() -> dict[str, list[dict[str, Any]]]:
         _add_holds(name, record)
         # A child the host still holds a live resume pin for must never be
         # reclaimed on age alone - the host intends to continue it.
-        purpose = str(record.get("purpose") or "")
-        if purpose.startswith(store.CHILD_PURPOSE_PREFIX) and hostapi.is_pinned_child(str(path)):
+        if store.is_child_purpose(record.get("purpose")) and hostapi.is_pinned_child(str(path)):
             out["pinned_child"].append({**name, "reason": "host resume pin is active"})
 
     # A hold whose tree is already gone is invisible to the disk walk above;
@@ -141,6 +146,9 @@ def drift() -> dict[str, list[dict[str, Any]]]:
     abandoned, missing = _external_drift()
     out["external_dir_abandoned"].extend(abandoned)
     out["external_dir_missing"].extend(missing)
+    gone_sessions, archived_sessions = _gateway_session_drift()
+    out["binding_session_gone"].extend(gone_sessions)
+    out["binding_session_archived"].extend(archived_sessions)
 
     return {k: v for k, v in out.items() if v}
 
@@ -162,7 +170,7 @@ def _binding_drift() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     try:
         conn = db.connect()
         rows = conn.execute(
-            "SELECT b.session_id, b.repo, b.slug, b.path FROM bindings b"
+            "SELECT b.session_id, b.repo, b.slug, b.path, b.payload FROM bindings b"
             " WHERE COALESCE(b.slug, '') <> ''"
             "   AND COALESCE(b.mode, '') <> 'external'"
             "   AND NOT EXISTS (SELECT 1 FROM workspaces w"
@@ -172,6 +180,8 @@ def _binding_drift() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         logger.debug("reconcile: could not read bindings", exc_info=True)
         return orphan, dead
     for row in rows:
+        if _binding_retired_history(row["payload"]):
+            continue
         item = {
             "session_id": row["session_id"],
             "repo": row["repo"],
@@ -227,6 +237,66 @@ def _external_drift() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
             else:
                 abandoned.append({**item, "reason": "all binding sessions ended"})
     return abandoned, missing
+
+
+def _binding_retired_history(payload: Any) -> bool:
+    """True when a binding row is kept only as retired history (archive)."""
+    if not payload:
+        return False
+    try:
+        data = json.loads(payload) if isinstance(payload, str) else payload
+    except Exception:
+        return False
+    return isinstance(data, dict) and bool(data.get("workspace_retired"))
+
+
+def _gateway_session_drift() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Bindings the gateway's own state.db contradicts, read-only.
+
+    A binding whose session row no longer exists upstream is a session that
+    was deleted or pruned without its trigger reaching us (the safety net).
+    A binding whose session is merely paused/resumable still HAS a row and is
+    not reported. A session flagged ``archived`` upstream while its binding
+    is still open is the auto-archive case: auto-archive fires no hook, so
+    this read is its only detector. Report-only, like every other finding.
+    """
+    gone: list[dict[str, Any]] = []
+    archived: list[dict[str, Any]] = []
+    try:
+        states = hostapi.gateway_session_states()
+    except Exception:
+        logger.debug("reconcile: gateway state unreadable", exc_info=True)
+        return gone, archived
+    if states is None:
+        # Could not read state.db: report nothing rather than everything.
+        return gone, archived
+    try:
+        conn = db.connect()
+        rows = conn.execute(
+            "SELECT b.session_id, b.repo, b.slug, b.path, b.session_ended_at, b.payload"
+            " FROM bindings b"
+            " WHERE COALESCE(b.slug, '') <> ''"
+            "   AND COALESCE(b.mode, '') <> 'external'"
+        ).fetchall()
+    except Exception:
+        logger.debug("reconcile: could not read bindings for gateway state", exc_info=True)
+        return gone, archived
+    for row in rows:
+        if _binding_retired_history(row["payload"]):
+            continue
+        sid = str(row["session_id"])
+        item = {
+            "session_id": sid,
+            "repo": row["repo"],
+            "slug": row["slug"],
+            "path": row["path"],
+        }
+        info = states.get(sid)
+        if info is None:
+            gone.append({**item, "reason": "session no longer exists in state.db"})
+        elif info.get("archived") and not str(row["session_ended_at"] or ""):
+            archived.append({**item, "reason": "session is archived upstream"})
+    return gone, archived
 
 
 def _dead_capacity_rows() -> list[dict[str, Any]]:

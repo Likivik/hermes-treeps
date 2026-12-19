@@ -153,7 +153,7 @@ def lifecycle(
     record = item.get("record") or {}
     path = Path(str(item.get("path") or ""))
     sessions = tuple(str(x) for x in (record.get("sessions") or []))
-    is_child = str(record.get("purpose") or "").startswith(_store.CHILD_PURPOSE_PREFIX)
+    is_child = _store.is_child_purpose(record.get("purpose"))
     age_days = workspace_age_days(record, path)
 
     if item.get("orphan") or not sessions:

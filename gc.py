@@ -10,7 +10,7 @@ from . import (
     db,
     store,  # late-bound: tests monkeypatch store.<helper>, so bind at call time
 )
-from .errors import WorkspaceError
+from .errors import WorkspaceError  # noqa: F401  (re-exported for callers)
 from .lifecycle import (
     CHILD_HEARTBEAT_MIN_INTERVAL_S,
     CHILD_HEARTBEAT_STALE_HOURS,
@@ -155,7 +155,7 @@ def _child_workspace_records() -> list[dict[str, Any]]:
     except Exception:
         rows = []
     for record in rows:
-        if not str(record.get("purpose") or "").startswith(store.CHILD_PURPOSE_PREFIX):
+        if not store.is_child_purpose(record.get("purpose")):
             continue
         path = str(record.get("path") or "")
         if not path:
@@ -183,7 +183,7 @@ def _ended_child_workspaces() -> list[dict[str, Any]]:
     seen: set[str] = set()
     for item in store.list_workspaces():
         record = item.get("record") or {}
-        if not str(record.get("purpose") or "").startswith(store.CHILD_PURPOSE_PREFIX):
+        if not store.is_child_purpose(record.get("purpose")):
             continue
         sids = [str(x) for x in (record.get("sessions") or [])]
         if not sids:
@@ -256,8 +256,11 @@ def _classify_orphan(item: dict[str, Any], tiers: dict[str, list[dict[str, Any]]
 def gc_tiers() -> dict[str, list[dict[str, Any]]]:
     """Classify workspaces for reclamation. Dry-run by design: this only labels.
 
-    tier1: session(s) ended AND clean AND pushed AND no open PRs  -> safe to retire
-    tier2: ended but something could not be verified (or orphans) -> check first
+    tier1: CHILD workspace, ended, clean, old enough (ttl)   -> safe to reclaim
+    tier2: ended but something could not be verified (or orphans), and EVERY
+           main-session workspace (report-only: gc is not an authoritative
+           trigger for mains; they go only via session delete/prune/archive
+           or explicit retire)                                  -> check first
     tier3: a bound session is still live                          -> in use
     tier4: orphans with evidence of value (dirty, unpushed, fresh) -> needs attention
     """
@@ -313,7 +316,17 @@ def gc_tiers() -> dict[str, list[dict[str, Any]]]:
                 {**item, "why": "could not verify pushed state" if pushed is None else "unpushed commits"}
             )
         else:
-            tiers["tier1"].append({**item, "why": "ended, clean, pushed, no open PRs"})
+            # NEVER tier1: gc is not an authoritative removal trigger for a
+            # main-session workspace (DES/architecture.md). Reporting only.
+            tiers["tier2"].append(
+                {
+                    **item,
+                    "why": (
+                        "main workspace: removed only by session delete/prune/archive "
+                        "or explicit retire"
+                    ),
+                }
+            )
     # The disk walk only sees trees under the workspace root. The database
     # also knows about child workspaces elsewhere; a hard-dead orphan must
     # be reclaimable wherever its tree lives.
@@ -359,7 +372,14 @@ def gc_tiers() -> dict[str, list[dict[str, Any]]]:
 
 
 def gc_apply() -> list[str]:
-    """Retire exactly the tier1 set, through the same guarded store.retire().
+    """Reclaim exactly the tier1 CHILD set, through the guarded child primitive.
+
+    WHY only children: gc is NOT an authoritative removal trigger for a
+    main-session workspace (DES/architecture.md). A main tree is removed only
+    when the gateway disposes of its creating session (``on_session_delete``
+    for delete/prune/archive) or by explicit ``ws retire``. An ended main
+    workspace may be listed in a reporting tier, but this sweep never touches
+    it.
 
     WHY the child tier goes through :func:`reclaim_child_workspace` instead
     of ``store.retire()``: the child's work must SURVIVE the reclamation as a
@@ -371,36 +391,26 @@ def gc_apply() -> list[str]:
     done: list[str] = []
     for item in store.gc_tiers()["tier1"]:
         record = item.get("record") or {}
-        is_child = str(record.get("purpose") or "").startswith(store.CHILD_PURPOSE_PREFIX)
-        if is_child:
-            try:
-                result = store.reclaim_child_workspace(str(item["path"]))
-            except Exception as e:
-                logger.warning("gc skipped %s: %s", item["slug"], e)
-                continue
-            if result.get("ok"):
-                done.append(str(result.get("detail") or f"reclaimed {item['slug']}"))
-            else:
-                logger.warning(
-                    "gc skipped %s: %s", item["slug"], result.get("detail") or result.get("reason")
-                )
+        if not store.is_child_purpose(record.get("purpose")):
+            # Defensive: even if a caller/hand-built tier list names a main
+            # workspace, gc refuses to remove it.
+            logger.warning(
+                "gc refuses to retire main-session workspace %s: only session "
+                "delete/prune/archive or explicit retire may remove it",
+                item.get("slug"),
+            )
             continue
         try:
-            done.append(store.retire(item["slug"], allow_unpushed=False))
-        except WorkspaceError as e:
-            # A REFUSAL: the guard said no. Log it and move on.
-            logger.warning("gc skipped %s: %s", item["slug"], e)
+            result = store.reclaim_child_workspace(str(item["path"]))
         except Exception as e:
-            # A BROKEN retirement: a sqlite error in the row deletion, an
-            # OSError writing the archive, anything that is not a refusal.
-            #
-            # WHY this is caught and not allowed to escape: this loop is
-            # the sweep. An exception here ended the sweep on the FIRST
-            # bad workspace, and every workspace after it was never
-            # retired - so the sweep silently did less and less over
-            # time, and the stale trees it exists to remove stayed. One
-            # broken workspace must not stop the other retirements.
-            logger.warning("gc could not retire %s: %s", item["slug"], e)
+            logger.warning("gc skipped %s: %s", item["slug"], e)
+            continue
+        if result.get("ok"):
+            done.append(str(result.get("detail") or f"reclaimed {item['slug']}"))
+        else:
+            logger.warning(
+                "gc skipped %s: %s", item["slug"], result.get("detail") or result.get("reason")
+            )
     # Workspaceless session rows (cron, chat-only) never fire the session-end
     # hook, so they accumulate one per run and make "live" mean nothing.
     # They claim no path, so pruning them cannot pin or unpin any tree.
@@ -443,7 +453,7 @@ def gc_children_apply() -> list[str]:
     done: list[str] = []
     for item in store.gc_tiers()["tier1"]:
         record = item.get("record") or {}
-        if not str(record.get("purpose") or "").startswith(store.CHILD_PURPOSE_PREFIX):
+        if not store.is_child_purpose(record.get("purpose")):
             continue
         try:
             result = store.reclaim_child_workspace(str(item["path"]))

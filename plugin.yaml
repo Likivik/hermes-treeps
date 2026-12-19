@@ -36,6 +36,9 @@ provides_hooks:
   # instead of on_session_finalize; without it their bindings never get an end.
   # on_session_finalize is detach/reset (not death) and never stamps an end.
   - on_session_end
+  # The authoritative removal trigger: fired by session retention after a
+  # committed delete, prune or deliberate archive (never by auto-archive).
+  - on_session_delete
   # The host's dedicated subagent lifecycle hooks. The child-end report is
   # built from these: subagent_start maps the child to its parent, and
   # subagent_stop hands the child's workspace state to the parent.

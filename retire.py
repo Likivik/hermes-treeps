@@ -502,13 +502,13 @@ def reclaim_child_workspace(
     # delegation tree. A user workspace holds a human's work, and the
     # guards below (no open PRs, pushed, no live session) are about a
     # CHILD's lifecycle - they are not a substitute for asking a human.
-    if not purpose.startswith(store.CHILD_PURPOSE_PREFIX):
+    if not store.is_child_purpose(purpose):
         out.update(
             {
                 "reason": "not_a_child_workspace",
                 "detail": (
                     f"purpose {purpose!r} is not a child purpose "
-                    f"(expected the {store.CHILD_PURPOSE_PREFIX!r} prefix) - a user "
+                    f"(expected {store.CHILD_PURPOSE_TAG!r} or the {store.CHILD_PURPOSE_PREFIX!r} prefix) - a user "
                     "workspace is never reclaimed by this path"
                 ),
             }
