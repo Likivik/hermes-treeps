@@ -427,11 +427,49 @@ def sanitize_slug(slug: str) -> str:
     return out
 
 
-def create(repo_name: str, slug: str, purpose: str = "", revision: str | None = None) -> dict[str, Any]:
-    """Create the workspace and its record together: neither exists without the other."""
-    slug = sanitize_slug(slug)
+def minted_slug(repo_name: str, session_id: str) -> str:
+    """The ONE legal workspace name: ``<repo>-<full creating session id>``.
+
+    Minted, not supplied: every creation path derives the slug from the repo
+    and the creating session's full id, so the tree name is self-describing
+    and globally unique by construction.
+    """
+    sid = str(session_id or "").strip()
+    if not sid or sid == "unknown":
+        raise WorkspaceError("cannot mint a workspace name without a creating session id")
+    slug = sanitize_slug(f"{repo_name}-{sid}")
     if not _SLUG_RE.match(slug):
-        raise WorkspaceError(f"invalid slug {slug!r}: lowercase letters, digits, '.', '_', '-'; <=64 chars")
+        raise WorkspaceError(
+            f"invalid minted slug {slug!r}: lowercase letters, digits, '.', '_', '-'; <=200 chars"
+        )
+    return slug
+
+
+def create(
+    repo_name: str,
+    slug: str | None = None,
+    purpose: str = "",
+    revision: str | None = None,
+    *,
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Create the workspace and its record together: neither exists without the other."""
+    sid = str(session_id or "").strip()
+    if not sid or sid == "unknown":
+        raise WorkspaceError(
+            "workspace names are minted from the creating session id: session_id is required"
+        )
+    expected = minted_slug(repo_name, sid)
+    if slug is not None and sanitize_slug(slug) != expected:
+        raise WorkspaceError(
+            f"refused caller-supplied slug {slug!r}: workspace names are minted as "
+            f"{expected!r} (repo + creating session id {sid!r})"
+        )
+    slug = expected
+    if not _SLUG_RE.match(slug):
+        raise WorkspaceError(
+            f"invalid slug {slug!r}: lowercase letters, digits, '.', '_', '-'; <=200 chars"
+        )
 
     repo = find_repo(repo_name)
     dest = workspace_path(repo_name, slug)
@@ -456,6 +494,7 @@ def create(repo_name: str, slug: str, purpose: str = "", revision: str | None = 
         "slug": slug,
         "path": str(dest),
         "purpose": purpose,
+        "creator": sid,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "vcs": kind,
         "sessions": [],
@@ -487,7 +526,22 @@ def bind_session(ws: Path, session_id: str) -> dict[str, Any]:
     record = read_record(ws)
     if record is None:
         raise WorkspaceError(f"{ws} has no workspace record - not a workspace this plugin made")
-    db.add_workspace_session(str(record.get("repo") or ""), str(record.get("slug") or ""), session_id)
+    slug = str(record.get("slug") or "")
+    creator = str(record.get("creator") or "")
+    if creator and creator != session_id:
+        raise WorkspaceError(
+            f"worktree_bind_refused: workspace {slug!r} was created by session "
+            f"{creator!r}; session {session_id!r} may not bind it "
+            "(one worktree, one session, forever)"
+        )
+    others = [str(s) for s in (record.get("sessions") or []) if str(s) != str(session_id)]
+    if others:
+        raise WorkspaceError(
+            f"worktree_bind_refused: workspace {slug!r} is already bound to session "
+            f"{others[0]!r}; session {session_id!r} may not bind it "
+            "(one worktree, one session, forever)"
+        )
+    db.add_workspace_session(str(record.get("repo") or ""), slug, session_id)
     return read_record(ws) or record
 
 
@@ -548,7 +602,7 @@ def bind_external(path: str, session_id: str, title: str = "") -> dict[str, Any]
 
 # Slugs are the only user-supplied path component: this pattern is what keeps
 # a traversal from ever reaching the filesystem (see find_workspace()).
-_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,199}$")
 
 # Child-workspace markers. These live here, with the record layer, because
 # childspace.py binds them at import time; if the gc policy owned them, that
@@ -571,7 +625,7 @@ def find_workspace(slug: str) -> Path:
     """
     slug = str(slug or "")
     if not _SLUG_RE.match(slug):
-        raise WorkspaceError(f"invalid slug {slug!r}: lowercase letters, digits, '.', '_', '-'; <=64 chars")
+        raise WorkspaceError(f"invalid slug {slug!r}: lowercase letters, digits, '.', '_', '-'; <=200 chars")
     root = root_dir()
     try:
         root_resolved = root.resolve()

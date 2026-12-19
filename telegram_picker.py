@@ -343,9 +343,9 @@ def _resolve_session(update: Any, record: dict[str, Any]) -> str:
 
 def _bind_local(entry: dict[str, Any], session_id: str) -> dict[str, Any]:
     repo = _entry_name(entry)
-    slug = f"{repo}-{session_id[-6:]}" if session_id else repo
+    slug = store.minted_slug(repo, session_id)
     existing = store.read_state(session_id)
-    workspace = store.create(repo, slug, purpose="")
+    workspace = store.create(repo, slug, purpose="", session_id=session_id)
     bound_slug = str(workspace.get("slug") or slug)
     bound_path = str(workspace.get("path") or store.workspace_path(repo, bound_slug))
     store.bind_session(Path(bound_path), session_id)

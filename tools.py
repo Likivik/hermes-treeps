@@ -42,7 +42,6 @@ def _ws_tools() -> tuple[tuple[str, dict[str, Any], Any], ...]:
             "type": "object",
             "properties": {
                 "repo": {"type": "string", "description": "repo name under the configured repo roots, e.g. hermes-pylon"},
-                "slug": {"type": "string", "description": "workspace name, lowercase; defaults to <repo>-<last 6 of session id> - pass one only if the user asked for a specific name"},
                 "title": {"type": "string", "description": "the session title the user gave (required when known)"},
                 "purpose": {"type": "string", "description": "one line: what this session is for"},
                 "rebind": {"type": "boolean", "description": "true to move this session from its current workspace to the new one"},
@@ -137,8 +136,12 @@ def _tool_new(args: dict[str, Any], **kw: Any) -> str:
     try:
         sid = _session_id(kw)
         title = str(args.get("title") or "").strip()
-        slug = str(args.get("slug") or "").strip()
         purpose = str(args.get("purpose") or "")
+        if str(args.get("slug") or "").strip():
+            return json.dumps({
+                "ok": False,
+                "error": "slug: workspace names are minted as <repo>-<full session id>; a caller-supplied slug is refused",
+            })
         # LAYER 1: a delegated child may not mint a user-class workspace.
         # Its purpose and slug are IGNORED and the child shape is forced -
         # see _forced_child_shape() for the live failure this prevents.
@@ -163,11 +166,13 @@ def _tool_new(args: dict[str, Any], **kw: Any) -> str:
         if not path and not repo:
             return json.dumps({"ok": False, "error": "ws_new needs repo (or path for an external repo)"})
 
-        if not slug and not path:
-            # Stable naming: the path follows the session id, never the title.
-            # Titles get renamed constantly and there is no rename hook to keep a
-            # path in sync; an id-derived slug needs no syncing at all.
-            slug = f"{repo}-{sid[-6:]}" if sid and sid != "unknown" else repo
+        slug = ""
+        if not path:
+            # Minted, not supplied: <repo>-<full creating session id>.
+            try:
+                slug = child_slug if forced_child and child_slug else store.minted_slug(repo, sid)
+            except store.WorkspaceError as e:
+                return json.dumps({"ok": False, "error": str(e)})
         # The comparison is on (repo, slug), not the slug alone: two repos can
         # share a slug, and comparing slugs alone let a session bound to repo A
         # silently bind repo B's workspace of the same name. The requested slug
@@ -274,7 +279,7 @@ def _tool_new(args: dict[str, Any], **kw: Any) -> str:
                     tail = " No remote repos found in the catalogue."
                 return json.dumps({"ok": False, "error": disk_error + tail})
 
-        record = store.create(repo, slug, purpose=purpose)
+        record = store.create(repo, slug, purpose=purpose, session_id=sid)
         # WHY the record's slug/path and not our own copy: create() SANITISES
         # the slug ("Fix The Widget" -> "fix-the-widget"). Binding the raw slug
         # pointed at a path that does not exist, so the session stayed unbound
