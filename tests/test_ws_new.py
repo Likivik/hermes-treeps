@@ -38,30 +38,28 @@ def fake_repo(tmp_path, monkeypatch):
 
 
 def test_ws_new_binds_the_CANONICAL_slug(fake_repo, state_home):
-    """The bound path must be the one on disk, not the requested spelling.
+    """The bound path must be the minted one: <repo>-<full session id>.
 
-    Prevents (P1-7): create() sanitises the slug ("Fix The Widget" ->
-    "fix-the-widget"), but the caller bound `workspace_path(repo, raw_slug)`.
-    The session then pointed at a path that does not exist, and the created
-    workspace leaked, unbound, forever.
+    Prevents (P1-7): create() sanitises the slug, and a caller-supplied slug
+    is refused outright - the name is derived from the session id.
     """
-    out = _ws_new({"repo": "repo", "slug": "Fix The Widget"}, "sid-a")
+    out = _ws_new({"repo": "repo"}, "sid-a")
     assert out["ok"] is True, out
     assert Path(out["path"]).is_dir(), f"bound path does not exist: {out['path']}"
-    assert Path(out["path"]).name == "fix-the-widget", out
+    assert Path(out["path"]).name == "repo-sid-a", out
     state = STORE.read_state("sid-a")
     assert state is not None, "the session was never bound"
     assert state["path"] == out["path"]
-    assert state["slug"] == "fix-the-widget"
+    assert state["slug"] == "repo-sid-a"
     # The workspace's own record lists this session.
     rec = STORE.read_record(Path(out["path"]))
     assert rec is not None and "sid-a" in rec["sessions"], rec
 
 
 def test_ws_new_rebinding_keeps_the_same_workspace(fake_repo, state_home):
-    """Re-requesting the SAME workspace (different spelling) is not a re-bind."""
-    _ws_new({"repo": "repo", "slug": "fix-the-widget"}, "sid-b")
-    out = _ws_new({"repo": "repo", "slug": "Fix The Widget"}, "sid-b")
+    """Re-requesting the SAME workspace is not a re-bind."""
+    _ws_new({"repo": "repo"}, "sid-b")
+    out = _ws_new({"repo": "repo"}, "sid-b")
     assert out["ok"] is True, out
     assert out.get("needs_confirmation") is not True, out
 
@@ -72,8 +70,8 @@ def test_ws_new_refuses_a_different_workspace_without_rebind(fake_repo, state_ho
     Prevents (P1-6): a session could end up bound to two workspaces at once,
     so retire() refused the first forever while it sat on disk, unowned.
     """
-    _ws_new({"repo": "repo", "slug": "one"}, "sid-c")
-    out = _ws_new({"repo": "repo", "slug": "two"}, "sid-c")
+    _ws_new({"repo": "repo"}, "sid-c")
+    out = _ws_new({"repo": "other"}, "sid-c")
     assert out["ok"] is False, out
     assert out.get("needs_confirmation") is True, out
     assert "already bound" in out["error"], out
@@ -87,12 +85,12 @@ def test_ws_new_rebind_detaches_the_old_workspace(fake_repo, state_home):
     cleaned up. The old tree stays on disk; only the session's claim on it is
     dropped.
     """
-    first = _ws_new({"repo": "repo", "slug": "one"}, "sid-d")
+    first = _ws_new({"repo": "repo"}, "sid-d")
     assert first["ok"] is True, first
     old_path = Path(first["path"])
     assert "sid-d" in (STORE.read_record(old_path) or {})["sessions"]
 
-    second = _ws_new({"repo": "repo", "slug": "two", "rebind": True}, "sid-d")
+    second = _ws_new({"repo": "other", "rebind": True}, "sid-d")
     assert second["ok"] is True, second
     assert second["path"] != first["path"]
 
@@ -134,7 +132,7 @@ def test_ws_new_external_path_needs_confirmation_when_repo_bound(
     check, so switching from a repo workspace to an external tree silently
     dropped the repo binding (and left it claimed).
     """
-    _ws_new({"repo": "repo", "slug": "one"}, "sid-f")
+    _ws_new({"repo": "repo"}, "sid-f")
     ext = tmp_path / "external-tree"
     ext.mkdir()
     out = _ws_new({"path": str(ext)}, "sid-f")
@@ -151,7 +149,7 @@ def test_ws_new_default_slug_follows_the_session_id(fake_repo, state_home):
     """
     out = _ws_new({"repo": "repo"}, "sid-abcdef123456")
     assert out["ok"] is True, out
-    assert Path(out["path"]).name == "repo-123456", out
+    assert Path(out["path"]).name == "repo-sid-abcdef123456", out
 
 
 # ── not on disk, but on a remote: the clone must be an approved step ──────────
@@ -196,7 +194,7 @@ def test_ws_new_off_disk_remote_repo_asks_before_cloning(
         "name": "achiyon", "owner": "likivik",
         "url": "https://forgejo.example/owner/achiyon.git", "source": "forgejo",
     }])
-    out = _ws_new({"repo": "achiyon", "slug": "work"}, "sid-remote-1")
+    out = _ws_new({"repo": "achiyon"}, "sid-remote-1")
     assert out["ok"] is False, out
     assert out.get("needs_confirmation") is True, out
     assert out["remote"]["url"] == "https://forgejo.example/owner/achiyon.git", out
@@ -240,7 +238,7 @@ def test_ws_new_with_create_repo_clones_after_approval(
     monkeypatch.setattr(STORE, "is_jj", lambda repo: False)
     monkeypatch.setattr(STORE, "run", lambda cmd, **kw: None)
 
-    out = _ws_new({"repo": "achiyon", "slug": "work", "create_repo": True}, "sid-remote-2")
+    out = _ws_new({"repo": "achiyon", "create_repo": True}, "sid-remote-2")
     assert out["ok"] is True, out
     assert cloned == [("achiyon", "https://forgejo.example/owner/achiyon.git")], cloned
 
@@ -257,7 +255,7 @@ def test_ws_new_unknown_repo_names_the_remotes_it_did_see(
         {"name": "hermes-treeps", "owner": "likivik", "url": "https://gh/o/hermes-treeps", "source": "github"},
         {"name": "spectacle", "owner": "likivik", "url": "https://gh/o/spectacle", "source": "github"},
     ])
-    out = _ws_new({"repo": "achiyon", "slug": "work"}, "sid-unknown-1")
+    out = _ws_new({"repo": "achiyon"}, "sid-unknown-1")
     assert out["ok"] is False, out
     assert out.get("needs_confirmation") is not True, out
     assert "hermes-treeps" in out["error"], out
@@ -278,7 +276,7 @@ def test_ws_new_survives_a_dead_remote_catalogue(
         raise RuntimeError("network is down")
 
     monkeypatch.setattr(STORE, "remote_repos", _boom)
-    out = _ws_new({"repo": "achiyon", "slug": "work"}, "sid-dead-1")
+    out = _ws_new({"repo": "achiyon"}, "sid-dead-1")
     assert out["ok"] is False, out
     assert "Traceback" not in out["error"], out
     assert "catalogue" in out["error"].lower(), out
@@ -326,7 +324,7 @@ def test_a_user_purpose_cannot_use_the_reserved_child_prefix(monkeypatch, state_
     purpose with the same prefix would make a normal workspace look like a
     throwaway child and get collected on age alone.
     """
-    args = {"repo": "repo", "slug": "user-purpose", "purpose": "child: release prep"}
+    args = {"repo": "repo", "purpose": "child: release prep"}
     out = json.loads(TOOLS._tool_new(args, session_id="sid-reserved"))
     assert out["ok"] is False, out
     assert "reserved" in out["error"], out

@@ -116,7 +116,7 @@ def test_local_tap_binds_immediately_without_a_confirmation(monkeypatch):
     query = FakeQuery(f"sel:{token}:alpha")
     bound = {}
 
-    monkeypatch.setattr(STORE, "create", lambda repo, slug, purpose="": {"repo": repo, "slug": slug, "path": "/tmp/ws"})
+    monkeypatch.setattr(STORE, "create", lambda repo, slug, purpose="", **kw: {"repo": repo, "slug": slug, "path": "/tmp/ws"})
     monkeypatch.setattr(STORE, "bind_session", lambda path, sid: bound.update(path=str(path), sid=sid))
     monkeypatch.setattr(STORE, "write_state", lambda sid, payload: bound.update(state=payload))
 
@@ -124,7 +124,7 @@ def test_local_tap_binds_immediately_without_a_confirmation(monkeypatch):
 
     assert bound["sid"] == "sid-picker"
     assert bound["state"]["repo"] == "alpha"
-    assert query.answers == ["-> alpha/alpha-picker"]
+    assert query.answers == ["-> alpha/alpha-sid-picker"]
     assert all("confirm" not in str(edit[1]).lower() for edit in query.edits)
 
 
@@ -139,7 +139,7 @@ def test_bind_local_detaches_the_previous_workspace(monkeypatch):
     )
     monkeypatch.setattr(
         STORE, "create",
-        lambda repo, slug, purpose="": {"repo": repo, "slug": slug, "path": new_path},
+        lambda repo, slug, purpose="", **kw: {"repo": repo, "slug": slug, "path": new_path},
     )
     monkeypatch.setattr(
         STORE, "bind_session",
@@ -159,7 +159,7 @@ def test_bind_local_detaches_the_previous_workspace(monkeypatch):
 
     assert ("detach", old_path, "sid-picker") in calls, calls
     assert calls.index(("detach", old_path, "sid-picker")) < calls.index(
-        ("state", "alpha-picker", "sid-picker")
+        ("state", "alpha-sid-picker", "sid-picker")
     ), calls
 
 
@@ -233,7 +233,7 @@ def test_confirm_clones_in_a_background_thread_and_binds_on_completion(monkeypat
         return "/tmp/beta"
 
     monkeypatch.setattr(STORE, "ensure_local", slow_clone)
-    monkeypatch.setattr(STORE, "create", lambda repo, slug, purpose="": {"repo": repo, "slug": slug, "path": "/tmp/ws"})
+    monkeypatch.setattr(STORE, "create", lambda repo, slug, purpose="", **kw: {"repo": repo, "slug": slug, "path": "/tmp/ws"})
     monkeypatch.setattr(STORE, "bind_session", lambda path, sid: bound.update(path=str(path), sid=sid))
     monkeypatch.setattr(STORE, "write_state", lambda sid, payload: bound.update(state=payload))
 
@@ -263,7 +263,7 @@ def test_status_message_is_edited_at_most_twice(monkeypatch):
     token = STORE.new_token([entry], session_id="sid-picker", kind="clone")
     query = FakeQuery(f"clone-confirm:{token}:beta")
     monkeypatch.setattr(STORE, "ensure_local", lambda repo, url: "/tmp/beta")
-    monkeypatch.setattr(STORE, "create", lambda repo, slug, purpose="": {"repo": repo, "slug": slug, "path": "/tmp/ws"})
+    monkeypatch.setattr(STORE, "create", lambda repo, slug, purpose="", **kw: {"repo": repo, "slug": slug, "path": "/tmp/ws"})
     monkeypatch.setattr(STORE, "bind_session", lambda path, sid: None)
     monkeypatch.setattr(STORE, "write_state", lambda sid, payload: None)
 

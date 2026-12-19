@@ -271,15 +271,15 @@ def test_create_returns_the_canonical_slug_and_path(tmp_path, monkeypatch):
     monkeypatch.setattr(STORE, "is_jj", lambda repo: False)
     monkeypatch.setattr(STORE, "run", lambda cmd, **kw: None)
 
-    rec = STORE.create("repo", "Fix The Widget", purpose="test")
-    assert rec["slug"] == "fix-the-widget", rec
+    rec = STORE.create("repo", session_id="Sid-1", purpose="test")
+    assert rec["slug"] == "repo-sid-1", rec
     on_disk = root / "repo" / rec["slug"]
     assert rec["path"] == str(on_disk), rec
     # The record is in the database, keyed by (repo, slug), and readable back
     # through the same API every other caller uses.
     stored = STORE.read_record(on_disk)
     assert stored is not None, "the workspace record was not stored"
-    assert stored["slug"] == "fix-the-widget", stored
+    assert stored["slug"] == "repo-sid-1", stored
     assert stored["path"] == str(on_disk), stored
 
 

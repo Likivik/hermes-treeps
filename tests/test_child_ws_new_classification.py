@@ -82,7 +82,6 @@ def test_a_child_calling_ws_new_cannot_mint_a_user_workspace(fake_repo, state_ho
     out = _ws_new(
         {
             "repo": "repo",
-            "slug": "hermes-treeps-395325",
             "purpose": "feat: picker UI - flat tagged list, two-step clone, background bind",
         },
         CHILD,
@@ -95,10 +94,10 @@ def test_a_child_calling_ws_new_cannot_mint_a_user_workspace(fake_repo, state_ho
     assert rec["purpose"] == f"{CHILD_PREFIX}{PARENT}", rec
     assert not rec["purpose"].startswith("feat:"), rec
 
-    # The slug is child-shaped, not the caller's slug.
-    assert rec["slug"] != "hermes-treeps-395325", rec
-    assert rec["slug"].startswith("parent-slug-child-"), rec
-    assert rec["slug"].endswith(CHILD[-6:]), rec
+    # The slug is minted from the full child session id, never caller-supplied.
+    assert rec["slug"] == "repo-child-session-abcdef", rec
+    assert rec["slug"].endswith(CHILD), rec
+    assert rec["creator"] == CHILD, rec
 
 
 def test_a_child_ws_new_is_classified_as_a_child_workspace(fake_repo, state_home, monkeypatch):
@@ -111,7 +110,7 @@ def test_a_child_ws_new_is_classified_as_a_child_workspace(fake_repo, state_home
     STORE.db.write_child_run(CHILD, PARENT)
     STORE.write_state(PARENT, {"mode": "repo", "repo": "repo", "slug": "parent-slug", "path": "/tmp/parent"})
 
-    out = _ws_new({"repo": "repo", "slug": "whatever", "purpose": "goal text"}, CHILD)
+    out = _ws_new({"repo": "repo", "purpose": "goal text"}, CHILD)
     assert out["ok"] is True, out
     rec = STORE.read_record(Path(out["path"]))
     assert PLUGIN.childspace.is_child_workspace(rec), rec
@@ -133,13 +132,13 @@ def test_a_user_session_calling_ws_new_keeps_its_own_purpose_and_slug(fake_repo,
     _fake_child_context(monkeypatch, value=False)
 
     out = _ws_new(
-        {"repo": "repo", "slug": "my-own-slug", "purpose": "feat: my own goal text"},
+        {"repo": "repo", "purpose": "feat: my own goal text"},
         "sid-user-1",
     )
     assert out["ok"] is True, out
     rec = STORE.read_record(Path(out["path"]))
     assert rec["purpose"] == "feat: my own goal text", rec
-    assert rec["slug"] == "my-own-slug", rec
+    assert rec["slug"] == "repo-sid-user-1", rec
     assert not PLUGIN.childspace.is_child_workspace(rec), rec
 
 
@@ -147,10 +146,11 @@ def test_a_user_session_with_no_purpose_stays_unclassified(fake_repo, state_home
     """No purpose from the user means no child marker either."""
     _fake_child_context(monkeypatch, value=False)
 
-    out = _ws_new({"repo": "repo", "slug": "plain"}, "sid-user-2")
+    out = _ws_new({"repo": "repo"}, "sid-user-2")
     assert out["ok"] is True, out
     rec = STORE.read_record(Path(out["path"]))
     assert not rec["purpose"].startswith(CHILD_PREFIX), rec
+    assert rec["slug"] == "repo-sid-user-2", rec
 
 
 # ── (c) + (d) the gate self-heals an already-leaked record ─────────────────
@@ -168,15 +168,25 @@ def _leaked_child_record(fake_repo, state_home, monkeypatch):
     the child shape, so the pre-fix leak can no longer be reproduced through
     the tool - only through history.
     """
-    out = _ws_new({"repo": "repo", "slug": "leaked-slug", "purpose": "feat: picker UI goal text"}, "sid-pre-fix")
-    assert out["ok"] is True, out
-    path = Path(out["path"])
+    # The legacy leak shape: a record created before creator-forever existed
+    # (creator empty), carrying the goal text as purpose, already bound to
+    # the child. Built directly because today's creation path cannot mint it.
+    path = fake_repo / "repo" / "leaked-slug"
+    path.mkdir(parents=True, exist_ok=True)
+    STORE.write_record(
+        path,
+        {
+            "repo": "repo",
+            "slug": "leaked-slug",
+            "path": str(path),
+            "vcs": "jj",
+            "purpose": "feat: picker UI goal text",
+            "sessions": [CHILD],
+            "created_at": "2024-01-01T00:00:00",
+        },
+    )
     rec = STORE.read_record(path)
-    # The leak shape: the goal text is in the record.
     assert rec["purpose"] == "feat: picker UI goal text", rec
-    # Now bind the CHILD session to it, exactly as the pre-fix ws_new did.
-    STORE.bind_session(path, CHILD)
-    rec = STORE.read_record(path)
     assert CHILD in rec["sessions"], rec
     return path
 
@@ -260,7 +270,7 @@ def test_a_user_record_is_never_restamped_by_the_gate(fake_repo, state_home, mon
     not in the record's session list. That is the shape of an inherited
     workspace, and it must keep the parent's classification.
     """
-    out = _ws_new({"repo": "repo", "slug": "user-ws", "purpose": "my own purpose"}, "sid-user-3")
+    out = _ws_new({"repo": "repo", "purpose": "my own purpose"}, "sid-user-3")
     path = Path(out["path"])
     # The child's binding points at the user's workspace, but the user's
     # session owns the record.
@@ -269,7 +279,7 @@ def test_a_user_record_is_never_restamped_by_the_gate(fake_repo, state_home, mon
         {
             "mode": "repo",
             "repo": "repo",
-            "slug": "user-ws",
+            "slug": "repo-sid-user-3",
             "path": str(path),
             "inherited_from": PARENT,
             "parent_session_id": PARENT,

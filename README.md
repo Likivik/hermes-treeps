@@ -77,7 +77,7 @@ else's tree.
   lives there,
   the answer is `needs_confirmation: true` with the remote's name, owner, url
   and source, and nothing is written to disk; the clone happens only on the
-  second call, `ws_new(repo, slug, create_repo=true)`, after the user approves.
+  second call, `ws_new(repo, create_repo=true)`, after the user approves.
   If the repo is nowhere, the error names the remotes that do exist, so nobody
   keeps guessing repo names. `ws_doctor` lists the same picture
   (`repo_roots`, `local_candidates`, `remote_candidates`).
@@ -488,8 +488,10 @@ into the repo dir, and both roots sit at the same depth. The migration
 verifies this after every move and reports `verify_failed` if it does not
 hold.
 
-The slug format is unchanged: `<repo>-<last 6 of the session id>` for a
-session workspace, `<repo>-<sid6>-child-<hex>` for a delegated child.
+The slug is minted, not supplied: `<repo>-<full creating session id>` for
+both a session workspace and a delegated child workspace (the child's own
+session id). A caller-supplied slug is refused, and each tree records its
+creator session for the one-worktree-one-session-forever rule.
 
 ### Example: a nix devshell project
 

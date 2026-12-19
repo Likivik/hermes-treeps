@@ -33,6 +33,7 @@ def fake_repo(tmp_path, monkeypatch):
     monkeypatch.setattr(STORE, "find_repo", lambda name: source)
     monkeypatch.setattr(STORE, "is_jj", lambda repo: True)
     monkeypatch.setattr(STORE, "run", lambda cmd, **kw: None)
+    monkeypatch.setattr(CHILDSPACE.vcs, "working_copy_commit", lambda ws: "cafebabe1234")
     return STORE.workspaces_base()
 
 
@@ -50,7 +51,7 @@ def test_child_workspace_is_created_once_and_is_idempotent(fake_repo):
     out = CHILDSPACE.ensure_child_workspace("child-session-abcdef", PARENT_STATE)
     assert out["ok"] is True, out
     assert out["repo"] == "repo", out
-    assert out["slug"] == "parent-tree-child-abcdef", out
+    assert out["slug"] == "repo-child-session-abcdef", out
     assert Path(out["path"]).is_dir(), out
 
     again = CHILDSPACE.ensure_child_workspace("child-session-abcdef", PARENT_STATE)
@@ -121,7 +122,7 @@ def test_created_state_carries_inherited_from_and_the_purpose_marker(fake_repo):
     assert state is not None, "the child session was never bound"
     assert state["mode"] == "repo", state
     assert state["repo"] == "repo", state
-    assert state["slug"] == "parent-tree-child-abcdef", state
+    assert state["slug"] == "repo-child-session-abcdef", state
     # The record no longer carries lineage: the parent lives in session_edges.
     assert "inherited_from" not in state, state
     assert "parent_session_id" not in state, state
