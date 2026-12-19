@@ -35,6 +35,7 @@ provides_hooks:
   - on_session_finalize
   # The gateway reaps one-shot CLI sessions (ws_orphan_reap) and fires this
   # instead of on_session_finalize; without it their bindings never get an end.
+  # on_session_finalize is detach/reset (not death) and never stamps an end.
   - on_session_end
   # The host's dedicated subagent lifecycle hooks. The child-end report is
   # built from these: subagent_start maps the child to its parent, and

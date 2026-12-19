@@ -135,20 +135,21 @@ def _on_session_start(session_id: str = "", **kw: Any) -> None:
         logger.debug("workspace opening prompt skipped", exc_info=True)
 
 def _on_session_finalize(session_id: str = "", **kw: Any) -> None:
-    """Stamp the session state at the /new boundary: the gateway fires this with
-    the session about to end, so `ws list` can tell a normal ending from a
-    vanished session (a true orphan has no state file at all)."""
+    """No-op: detach/finalize is not death.
+
+    The gateway fires ``on_session_finalize`` on TUI websocket disconnects,
+    SIGTERM shutdowns, ``/new`` boundaries and session resets. Those pause a
+    session the gateway keeps resumable; stamping ``session_ended_at`` here
+    marked paused-but-live bindings ended (the mass-stamper bug). Only
+    ``_on_session_end`` — fired when the gateway actually disposes of a
+    session — writes the end stamp. Keep the hook registered so the manifest
+    and host wiring stay stable.
+    """
     try:
         sid = session_id or _session_id(kw)
-        state = store.read_state(sid)
-        if state is None:
-            return  # never resolved a workspace; nothing to stamp
-        if isinstance(state, dict):
-            state.setdefault("mode", "unknown")
-            state["session_ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-            store.write_state(sid, state)
+        logger.debug("session %s finalized (detach is not death); not stamping", sid)
     except Exception:
-        logger.debug("could not stamp session end", exc_info=True)
+        logger.debug("session finalize observer skipped", exc_info=True)
 
 
 def _on_session_end(session_id: str = "", **kw: Any) -> None:
