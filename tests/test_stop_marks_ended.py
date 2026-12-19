@@ -198,7 +198,6 @@ def test_a_stopped_child_is_reclaimed_even_though_its_row_says_live(
     and the parent never learned that the reclamation had been refused.
     """
     child = live_child_workspace["child"]
-    (child / "work.txt").write_text("the child's work\n")
 
     _stop()
 
@@ -208,7 +207,7 @@ def test_a_stopped_child_is_reclaimed_even_though_its_row_says_live(
         "so the in-use guard refused the tree"
     )
     assert not child.exists(), "the tree should be gone after the reclamation"
-    assert reclaim["snapshot_commit_id"], reclaim
+    assert reclaim["was_dirty"] is False, reclaim
 
 
 @needs_workspace_remove

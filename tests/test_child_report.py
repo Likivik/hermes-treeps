@@ -276,18 +276,15 @@ def test_a_broken_dirty_check_yields_state_unknown_and_the_hook_survives(bound_c
 def test_a_workspace_that_is_not_a_checkout_reports_state_unknown(bound_child):
     """The REAL check, unmocked: a directory that is not a checkout.
 
-    WHY this test exists and why it is not mocked: ``store.dirty`` (the
-    retire guard's boolean) answers "no changes" for a directory that is
-    not a checkout at all - the status command fails with empty output and
-    empty output reads as "clean". The reporting path uses the three-way
-    ``dirty_state`` for exactly this reason, and this test proves the two
-    really do differ.
+    The retire guard's boolean is now FAIL-CLOSED too: a directory that is
+    not a checkout is held (dirty=True), and the reporting path says
+    "cannot tell" (None). Both refuse to call it clean.
     """
     not_a_repo = bound_child / "not-a-repo"
     not_a_repo.mkdir()
 
-    # The retire guard's boolean says "clean"...
-    assert STORE.dirty(not_a_repo) is False, "the boolean guard changed"
+    # A non-checkout is dirty: held, never treated as clean work.
+    assert STORE.dirty(not_a_repo) is True
 
     # ...and the reporting path says "cannot tell".
     assert STORE.dirty_state(not_a_repo) is None
