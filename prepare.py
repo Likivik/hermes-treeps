@@ -117,6 +117,8 @@ def _git_env_for(path: Path) -> dict[str, str]:
                     env["GIT_DIR"] = str(git_dir)
                     env["GIT_WORK_TREE"] = str(path)
         except Exception:
+            # Best-effort GIT_DIR detection only; if we cannot resolve the
+            # parent git dir the caller falls back to running inside `path`.
             pass
     return env
 
