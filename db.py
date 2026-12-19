@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 PLUGIN_NAME = "hermes-treeps"
 DB_FILENAME = "data.db"
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # One lock for every multi-statement write. It is NEVER held across a
 # subprocess call: those can take seconds, and a lock held that long would
@@ -139,6 +139,20 @@ CREATE TABLE IF NOT EXISTS workspace_sessions (
     session_id TEXT NOT NULL,
     PRIMARY KEY (repo, slug, session_id)
 );
+
+-- History, not the live pointer: bindings stays one row per session (what it is
+-- bound to NOW); memberships is append-only (every workspace it ever bound).
+CREATE TABLE IF NOT EXISTS memberships (
+    session_id  TEXT NOT NULL,
+    repo        TEXT NOT NULL,
+    slug        TEXT NOT NULL,
+    first_bound TEXT NOT NULL DEFAULT '',
+    last_bound  TEXT NOT NULL DEFAULT '',
+    end_reason  TEXT NOT NULL DEFAULT 'bound',
+    ended_at    TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (session_id, repo, slug)
+);
+CREATE INDEX IF NOT EXISTS memberships_workspace_idx ON memberships(repo, slug);
 
 CREATE TABLE IF NOT EXISTS kv (
     key        TEXT PRIMARY KEY,
@@ -295,6 +309,20 @@ CREATE TABLE IF NOT EXISTS workspace_sessions (
     session_id TEXT NOT NULL,
     PRIMARY KEY (repo, slug, session_id)
 );
+
+-- History, not the live pointer: bindings stays one row per session (what it is
+-- bound to NOW); memberships is append-only (every workspace it ever bound).
+CREATE TABLE IF NOT EXISTS memberships (
+    session_id  TEXT NOT NULL,
+    repo        TEXT NOT NULL,
+    slug        TEXT NOT NULL,
+    first_bound TEXT NOT NULL DEFAULT '',
+    last_bound  TEXT NOT NULL DEFAULT '',
+    end_reason  TEXT NOT NULL DEFAULT 'bound',
+    ended_at    TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (session_id, repo, slug)
+);
+CREATE INDEX IF NOT EXISTS memberships_workspace_idx ON memberships(repo, slug);
 
 CREATE TABLE IF NOT EXISTS kv (
     key        TEXT PRIMARY KEY,
@@ -474,6 +502,25 @@ CREATE TABLE IF NOT EXISTS repos (
 );
 CREATE INDEX IF NOT EXISTS repos_name_idx ON repos(name);
 CREATE INDEX IF NOT EXISTS repos_path_idx ON repos(path);
+"""
+
+# The membership ledger. Created for a fresh database by SCHEMA and for an
+# EXISTING database on EVERY open (same reason as LATE_TABLES: a table added
+# later must reach a database that already migrated). Append-only: nothing
+# here ever deletes or rewrites history; an existing binding row seeds exactly
+# one membership row, and no timestamp is invented beyond the row's own.
+MEMBERSHIP_TABLES = """
+CREATE TABLE IF NOT EXISTS memberships (
+    session_id  TEXT NOT NULL,
+    repo        TEXT NOT NULL,
+    slug        TEXT NOT NULL,
+    first_bound TEXT NOT NULL DEFAULT '',
+    last_bound  TEXT NOT NULL DEFAULT '',
+    end_reason  TEXT NOT NULL DEFAULT 'bound',
+    ended_at    TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (session_id, repo, slug)
+);
+CREATE INDEX IF NOT EXISTS memberships_workspace_idx ON memberships(repo, slug);
 """
 
 LATE_TABLES = """
@@ -824,6 +871,11 @@ def _open_connection(path: str) -> sqlite3.Connection:
             # CREATE TABLE IF NOT EXISTS is a no-op on the second open.
             conn.executescript(LATE_TABLES)
             conn.executescript(REPO_TABLES)
+            conn.executescript(MEMBERSHIP_TABLES)
+            try:
+                _backfill_memberships(conn)
+            except Exception:
+                logger.warning("membership backfill failed; continuing", exc_info=True)
             conn.commit()
             # Record the version on the SAME connection, for fresh AND existing
             # databases alike: a future migration reads this row to decide what
@@ -1142,6 +1194,204 @@ def set_kv_json(key: str, value: Any) -> None:
     set_kv(key, json.dumps(value, sort_keys=True))
 
 
+# ── membership ledger (append-only history, distinct from the pointer) ──────
+#
+# ``bindings`` is currentlyBound: one row per session, overwritten on rebind.
+# ``memberships`` is belongsTo: one row per (session, repo, slug) ever bound,
+# never deleted. Its end_reason records why the membership stopped being live:
+# bound / detached / ended-delete / ended-prune / ended-archive / retired.
+
+MEMBERSHIP_END_REASONS = (
+    "bound", "detached", "ended-delete", "ended-prune", "ended-archive", "retired",
+)
+
+
+def membership_end_reason(reason: Any, *, default: str = "ended-delete") -> str:
+    """Map a session-end/retire reason onto the membership end-reason vocabulary."""
+    r = str(reason or "").strip().lower()
+    if r in MEMBERSHIP_END_REASONS:
+        return r
+    if r in ("retire", "retired"):
+        return "retired"
+    if r in ("detach", "detached"):
+        return "detached"
+    if r in ("delete", "prune", "archive"):
+        return f"ended-{r}"
+    return default
+
+
+def _now_membership_stamp() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _backfill_memberships(conn: sqlite3.Connection) -> None:
+    """Seed one membership row per existing binding row. Idempotent.
+
+    Only data already present in ``bindings`` is used: first_bound/last_bound
+    come from that row's updated_at (or ended_at), never a fabricated date,
+    and an existing membership row is never rewritten.
+    """
+    rows = conn.execute(
+        "SELECT session_id, repo, slug, updated_at, session_ended_at, extra, payload FROM bindings"
+    ).fetchall()
+    for r in rows:
+        sid = str(r["session_id"] or "")
+        repo = str(r["repo"] or "")
+        slug = str(r["slug"] or "")
+        if not sid or not repo or not slug:
+            continue
+        if conn.execute(
+            "SELECT 1 FROM memberships WHERE session_id=? AND repo=? AND slug=?",
+            (sid, repo, slug),
+        ).fetchone():
+            continue
+        when = str(r["updated_at"] or "")
+        ended = str(r["session_ended_at"] or "")
+        end_reason = "bound"
+        ended_at = ""
+        if ended:
+            reason_txt = ""
+            for col in ("payload", "extra"):
+                try:
+                    data = json.loads(r[col] or "{}")
+                except Exception:
+                    data = {}
+                if isinstance(data, dict) and data.get("session_end_reason"):
+                    reason_txt = str(data["session_end_reason"])
+                    break
+            end_reason = membership_end_reason(reason_txt)
+            ended_at = ended
+            if not when:
+                when = ended
+        conn.execute(
+            "INSERT OR IGNORE INTO memberships"
+            "(session_id, repo, slug, first_bound, last_bound, end_reason, ended_at)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (sid, repo, slug, when, when, end_reason, ended_at),
+        )
+
+
+def _record_membership_conn(
+    conn: sqlite3.Connection, session_id: str, repo: str, slug: str, when: str
+) -> None:
+    conn.execute(
+        "INSERT INTO memberships"
+        "(session_id, repo, slug, first_bound, last_bound, end_reason, ended_at)"
+        " VALUES(?,?,?,?,?,?,?)"
+        " ON CONFLICT(session_id, repo, slug) DO UPDATE SET"
+        " last_bound=CASE WHEN excluded.last_bound <> '' THEN excluded.last_bound ELSE memberships.last_bound END,"
+        " end_reason='bound', ended_at=''",
+        (session_id, repo, slug, when, when, "bound", ""),
+    )
+
+
+def record_membership(session_id: str, repo: str, slug: str, *, when: str = "") -> None:
+    """Append (or re-open) a membership row with end_reason='bound'."""
+    sid, repo, slug = str(session_id or ""), str(repo or ""), str(slug or "")
+    if not sid or not repo or not slug:
+        return
+    stamp = when or _now_membership_stamp()
+    with transaction() as conn:
+        _record_membership_conn(conn, sid, repo, slug, stamp)
+
+
+def detach_membership(repo: str, slug: str, session_id: str, *, when: str = "") -> None:
+    """Move a creator link to the ledger: stamp 'detached', never delete the row."""
+    repo, slug, sid = str(repo or ""), str(slug or ""), str(session_id or "")
+    if not repo or not slug or not sid:
+        return
+    stamp = when or _now_membership_stamp()
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM memberships WHERE session_id=? AND repo=? AND slug=?",
+            (sid, repo, slug),
+        ).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO memberships"
+                "(session_id, repo, slug, first_bound, last_bound, end_reason, ended_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (sid, repo, slug, stamp, stamp, "detached", stamp),
+            )
+        else:
+            conn.execute(
+                "UPDATE memberships SET end_reason='detached', ended_at=?"
+                " WHERE session_id=? AND repo=? AND slug=? AND end_reason='bound'",
+                (stamp, sid, repo, slug),
+            )
+
+
+def end_memberships_for_session(session_id: str, reason: Any = "", *, when: str = "") -> None:
+    """Stamp the session's still-active membership rows with ended-<why>."""
+    sid = str(session_id or "")
+    if not sid:
+        return
+    stamp = when or _now_membership_stamp()
+    er = membership_end_reason(reason)
+    with transaction() as conn:
+        conn.execute(
+            "UPDATE memberships SET end_reason=?, ended_at=?"
+            " WHERE session_id=? AND end_reason='bound'",
+            (er, stamp, sid),
+        )
+
+
+def end_memberships_for_workspace(repo: str, slug: str, reason: Any = "retired", *, when: str = "") -> None:
+    """Stamp every membership row of a workspace when the tree is retired."""
+    repo, slug = str(repo or ""), str(slug or "")
+    if not repo or not slug:
+        return
+    stamp = when or _now_membership_stamp()
+    er = membership_end_reason(reason, default="retired")
+    with transaction() as conn:
+        conn.execute(
+            "UPDATE memberships SET end_reason=?, ended_at=?"
+            " WHERE repo=? AND slug=? AND end_reason <> ?",
+            (er, stamp, repo, slug, er),
+        )
+
+
+def list_memberships(
+    *, session_id: str | None = None, repo: str | None = None, slug: str | None = None
+) -> list[dict[str, Any]]:
+    """The append-only membership ledger, optionally filtered."""
+    clauses: list[str] = []
+    args: list[Any] = []
+    if session_id is not None:
+        clauses.append("session_id=?")
+        args.append(str(session_id))
+    if repo is not None:
+        clauses.append("repo=?")
+        args.append(str(repo))
+    if slug is not None:
+        clauses.append("slug=?")
+        args.append(str(slug))
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    conn = connect()
+    rows = conn.execute(
+        "SELECT session_id, repo, slug, first_bound, last_bound, end_reason, ended_at"
+        f" FROM memberships{where} ORDER BY first_bound, repo, slug, session_id",
+        args,
+    ).fetchall()
+    return [
+        {
+            "session_id": str(r["session_id"]),
+            "repo": str(r["repo"]),
+            "slug": str(r["slug"]),
+            "first_bound": str(r["first_bound"] or ""),
+            "last_bound": str(r["last_bound"] or ""),
+            "end_reason": str(r["end_reason"] or ""),
+            "ended_at": str(r["ended_at"] or ""),
+        }
+        for r in rows
+    ]
+
+
+def read_membership(session_id: str, repo: str, slug: str) -> dict[str, Any] | None:
+    rows = list_memberships(session_id=session_id, repo=repo, slug=slug)
+    return rows[0] if rows else None
+
+
 # ── session records (the old state/<sid>.json) ───────────────────────────────
 
 
@@ -1175,12 +1425,44 @@ def read_binding(session_id: str) -> dict[str, Any] | None:
 
 
 def write_binding(session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Replace a session record. One transaction, one write."""
+    """Replace a session record. One transaction, one write.
+
+    Rebind/rewrite safety (TODO 12): a fresh state dict has no
+    ``session_ended_at``, so the old upsert silently cleared an existing end
+    stamp and its reason. The stamp survives unless the new write explicitly
+    supplies its own non-empty ``session_ended_at`` (which supersedes both the
+    stamp and, unless also supplied, the old reason).
+    """
     payload = dict(payload)
     payload.setdefault("session_id", session_id)
-    payload["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    extra = {k: v for k, v in payload.items() if k not in BINDING_COLUMNS and k not in ("session_id", "updated_at")}
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    payload["updated_at"] = now
     with transaction() as conn:
+        row = conn.execute("SELECT * FROM bindings WHERE session_id=?", (session_id,)).fetchone()
+        old: dict[str, Any] = {}
+        if row is not None:
+            for col in ("payload", "extra"):
+                try:
+                    data = json.loads(row[col] or "{}")
+                except Exception:
+                    data = {}
+                if isinstance(data, dict):
+                    for k, v in data.items():
+                        old.setdefault(k, v)
+        old_end = str(old.get("session_ended_at") or (row["session_ended_at"] if row is not None else "") or "").strip()
+        old_reason = str(old.get("session_end_reason") or "").strip()
+        if "session_ended_at" in payload and not str(payload.get("session_ended_at") or "").strip():
+            # Explicit supersede-with-empty: the caller is clearing the stamp.
+            payload["session_ended_at"] = None
+            if "session_end_reason" not in payload:
+                payload["session_end_reason"] = None
+        explicit_end = bool(str(payload.get("session_ended_at") or "").strip())
+        explicit_reason = bool(str(payload.get("session_end_reason") or "").strip())
+        if not explicit_end and old_end and "session_ended_at" not in payload:
+            payload["session_ended_at"] = old_end
+            if not explicit_reason and old_reason:
+                payload["session_end_reason"] = old_reason
+        extra = {k: v for k, v in payload.items() if k not in BINDING_COLUMNS and k not in ("session_id", "updated_at")}
         conn.execute(
             "INSERT INTO bindings(session_id, mode, repo, slug, path, title, inherited_from,"
             " inherited_at, session_ended_at, updated_at, repo_id, extra, payload)"
@@ -1207,6 +1489,33 @@ def write_binding(session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
                 json.dumps(payload, sort_keys=True),
             ),
         )
+        # ── ledger: history of every (session, repo, slug) ever bound ──────
+        new_repo = str(payload.get("repo") or "")
+        new_slug = str(payload.get("slug") or "")
+        new_mode = str(payload.get("mode") or "")
+        old_repo = str(row["repo"] or "") if row is not None else ""
+        old_slug = str(row["slug"] or "") if row is not None else ""
+        old_mode = str(row["mode"] or "") if row is not None else ""
+        if (
+            old_mode in ("repo", "external")
+            and old_repo and old_slug
+            and (old_repo, old_slug) != (new_repo, new_slug)
+        ):
+            conn.execute(
+                "UPDATE memberships SET end_reason='detached', ended_at=?"
+                " WHERE session_id=? AND repo=? AND slug=? AND end_reason='bound'",
+                (now, session_id, old_repo, old_slug),
+            )
+        if new_mode in ("repo", "external") and new_repo and new_slug:
+            _record_membership_conn(conn, session_id, new_repo, new_slug, now)
+        ended = str(payload.get("session_ended_at") or "").strip()
+        if ended:
+            er = membership_end_reason(payload.get("session_end_reason"))
+            conn.execute(
+                "UPDATE memberships SET end_reason=?, ended_at=?"
+                " WHERE session_id=? AND end_reason='bound'",
+                (er, ended, session_id),
+            )
     return payload
 
 
@@ -1679,7 +1988,12 @@ def _workspace_row_to_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[s
     record["sessions"] = [
         str(r[0])
         for r in conn.execute(
-            "SELECT session_id FROM workspace_sessions WHERE repo=? AND slug=? ORDER BY session_id",
+            "SELECT ws.session_id FROM workspace_sessions ws"
+            " LEFT JOIN memberships m ON m.session_id=ws.session_id"
+            "  AND m.repo=ws.repo AND m.slug=ws.slug"
+            " WHERE ws.repo=? AND ws.slug=?"
+            "  AND (m.session_id IS NULL OR m.end_reason <> 'detached')"
+            " ORDER BY ws.session_id",
             (row["repo"], row["slug"]),
         )
     ]

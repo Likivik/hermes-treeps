@@ -310,6 +310,9 @@ def test_the_stop_flow_reclaims_a_tree_whose_session_was_live(child_workspace):
             "repo": "repo",
             "slug": child.name,
             "path": str(child),
+            # explicit clear: a rewrite without the key preserves the stamp
+            # (TODO 12), so the fixture's already-ended row is reset on purpose.
+            "session_ended_at": None,
         },
     )
     state = STORE.read_state(CHILD) or {}
