@@ -344,10 +344,17 @@ def _resolve_session(update: Any, record: dict[str, Any]) -> str:
 def _bind_local(entry: dict[str, Any], session_id: str) -> dict[str, Any]:
     repo = _entry_name(entry)
     slug = f"{repo}-{session_id[-6:]}" if session_id else repo
+    existing = store.read_state(session_id)
     workspace = store.create(repo, slug, purpose="")
     bound_slug = str(workspace.get("slug") or slug)
     bound_path = str(workspace.get("path") or store.workspace_path(repo, bound_slug))
     store.bind_session(Path(bound_path), session_id)
+    # Mirror tools._tool_new: drop the session's claim on its PREVIOUS tree
+    # (the tree stays on disk) so a second picker tap cannot silently abandon
+    # the first tree while still listing the session as live on it.
+    from .tools import _detach_previous
+
+    _detach_previous(existing, bound_path, session_id, True)
     store.write_state(
         session_id,
         {"mode": "repo", "repo": repo, "slug": bound_slug, "path": bound_path},
