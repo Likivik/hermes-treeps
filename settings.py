@@ -120,9 +120,10 @@ DEFAULTS: dict[str, Any] = {
     # workspace. Empty means no command runs at all. It runs arbitrary code
     # by design - see README, "Prepare".
     "prepare_command": "",
-    # Repo-relative files copied into the workspace when it exists. A missing
-    # file is skipped with a note, never an error.
-    "prepare_files": [".env"],
+    # Repo-relative files copied into the workspace when it exists. Empty by
+    # default: ignored files are REPORTED in the creation result, never copied,
+    # because copying them multiplies secret sprawl. Opt in explicitly here.
+    "prepare_files": [],
     # Hard ceiling on the prepare command.
     "prepare_timeout_seconds": 300,
     # Reclaim a child's workspace the moment the child stops.

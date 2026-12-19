@@ -509,7 +509,7 @@ def test_the_prepare_defaults_are_what_the_feature_documents():
     cfg = settings_module.settings()
     assert cfg["prepare_enabled"] is True
     assert cfg["prepare_command"] == ""
-    assert cfg["prepare_files"] == [".env"]
+    assert cfg["prepare_files"] == []
     assert cfg["prepare_timeout_seconds"] == 300
 
 

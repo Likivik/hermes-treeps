@@ -22,7 +22,6 @@ platforms:
 provides_tools:
   - ws_new
   - ws_chatting
-  - ws_rename
   - ws_status
   - ws_doctor
   # ws_prepare lives in prepare.py and is registered through
@@ -123,7 +122,7 @@ config_schema:
   prepare_enabled:
     type: bool
     default: true
-    description: Run the workspace prepare step (copy files, run the prepare command).
+    description: Run the workspace prepare step (optionally copy configured files, run the prepare command).
   prepare_command:
     type: str
     default: ""
@@ -132,8 +131,10 @@ config_schema:
       Operator-configured; it runs arbitrary code by design.
   prepare_files:
     type: list
-    default: [".env"]
-    description: Repo-relative files copied into the new workspace when they exist.
+    default: []
+    description: >-
+      Repo-relative files explicitly copied into the new workspace when they
+      exist. Empty by default: gitignored files are reported, never copied.
   prepare_timeout_seconds:
     type: int
     default: 300
