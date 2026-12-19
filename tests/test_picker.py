@@ -128,6 +128,41 @@ def test_local_tap_binds_immediately_without_a_confirmation(monkeypatch):
     assert all("confirm" not in str(edit[1]).lower() for edit in query.edits)
 
 
+def test_bind_local_detaches_the_previous_workspace(monkeypatch):
+    """Binding again must drop the session's claim on its old tree first."""
+    old_path = "/tmp/old-ws"
+    new_path = "/tmp/new-ws"
+    calls = []
+    monkeypatch.setattr(
+        STORE, "read_state",
+        lambda sid: {"mode": "repo", "repo": "old", "slug": "old-ws", "path": old_path},
+    )
+    monkeypatch.setattr(
+        STORE, "create",
+        lambda repo, slug, purpose="": {"repo": repo, "slug": slug, "path": new_path},
+    )
+    monkeypatch.setattr(
+        STORE, "bind_session",
+        lambda path, sid: calls.append(("bind", str(path), sid)),
+    )
+    monkeypatch.setattr(
+        STORE, "detach",
+        lambda path, sid: calls.append(("detach", str(path), sid)),
+    )
+    monkeypatch.setattr(
+        STORE, "write_state",
+        lambda sid, payload: calls.append(("state", payload["slug"], sid)),
+    )
+    entry = {"name": "alpha", "tag": "local", "clone_url": "", "local_path": "/tmp/alpha", "owner": ""}
+
+    TP._bind_local(entry, "sid-picker")
+
+    assert ("detach", old_path, "sid-picker") in calls, calls
+    assert calls.index(("detach", old_path, "sid-picker")) < calls.index(
+        ("state", "alpha-picker", "sid-picker")
+    ), calls
+
+
 def test_forge_tap_shows_confirmation_and_does_not_clone(monkeypatch):
     """The first tap on a forge row is only an approval request."""
     _patch_session(monkeypatch)

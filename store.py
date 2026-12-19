@@ -546,49 +546,8 @@ def bind_external(path: str, session_id: str, title: str = "") -> dict[str, Any]
     return state
 
 
-def rename(old_slug: str, new_slug: str) -> str:
-    """Move a workspace directory and fix every record that mentions it.
-
-    Safe for jj: workspaces are keyed by working-copy commit, not path (verified
-    - `jj st` works after a plain mv). The internal jj name stays the old slug;
-    our records are authoritative.
-    """
-    # The OLD slug is validated too: rename() is the one call that MOVES a
-    # directory, so a traversal in old_slug would move (not just read) a tree
-    # outside the root. find_workspace() already refuses such a slug; this is
-    # the explicit, local refusal so the failure names the bad argument.
-    # It is checked BEFORE the lookup, so the error names the bad argument
-    # instead of "no workspace <traversal>".
-    if not _SLUG_RE.match(str(old_slug or "")):
-        raise WorkspaceError(f"invalid slug {old_slug!r} (old slug): lowercase letters, digits, '.', '_', '-'; <=64 chars")
-    if not _SLUG_RE.match(str(new_slug or "")):
-        raise WorkspaceError(f"invalid new slug {new_slug!r}")
-    ws = find_workspace(old_slug)
-    dest = ws.parent / new_slug
-    if dest.exists():
-        raise WorkspaceError(f"{dest} already exists")
-    old_path = str(ws)
-    record = read_record(ws) or {}
-    repo = str(record.get("repo") or ws.parent.name)
-    ws.rename(dest)
-    # The workspace row is keyed by (repo, slug), so a rename is a key change:
-    # the row moves with the directory, and the session rows move with it (a
-    # stale row would keep the old workspace claiming the session, and
-    # retire() would refuse it forever).
-    db.rename_workspace(repo, str(old_slug), str(new_slug), str(dest))
-    record["slug"] = new_slug
-    record["path"] = str(dest)
-    for sid in record.get("sessions") or []:
-        st = read_state(str(sid))
-        if st and st.get("path") == old_path:
-            st["path"] = str(dest)
-            st["slug"] = new_slug
-            write_state(str(sid), st)
-    return f"renamed {old_slug} -> {dest}"
-
-
 # Slugs are the only user-supplied path component: this pattern is what keeps
-# a traversal from ever reaching the filesystem (see rename(), find_workspace()).
+# a traversal from ever reaching the filesystem (see find_workspace()).
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 # Child-workspace markers. These live here, with the record layer, because
@@ -628,7 +587,7 @@ def find_workspace(slug: str) -> Path:
         except OSError:
             continue
         # A hit outside the root is never a workspace of ours: refuse it rather
-        # than hand back a path that rename()/retire() would then destroy.
+        # than hand back a path that retire() would then destroy.
         if not resolved.is_relative_to(root_resolved):
             logger.warning("find_workspace: refusing out-of-root hit %s", p)
             continue

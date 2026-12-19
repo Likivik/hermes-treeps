@@ -40,6 +40,10 @@ def drift() -> dict[str, list[dict[str, Any]]]:
         "pinned_child": [],
         "orphan_binding": [],
         "dead_binding_path": [],
+        # External directories have no workspaces row by design, so they get
+        # their own classes instead of being mislabelled orphan bindings.
+        "external_dir_abandoned": [],
+        "external_dir_missing": [],
         # Identity drift. A name that resolves to two remotes (a project and its
         # fork) and a path whose origin changed under a recorded identity (the
         # directory was deleted and refilled with a different repository).
@@ -134,6 +138,9 @@ def drift() -> dict[str, list[dict[str, Any]]]:
     orphan, dead = _binding_drift()
     out["orphan_binding"].extend(orphan)
     out["dead_binding_path"].extend(dead)
+    abandoned, missing = _external_drift()
+    out["external_dir_abandoned"].extend(abandoned)
+    out["external_dir_missing"].extend(missing)
 
     return {k: v for k, v in out.items() if v}
 
@@ -157,6 +164,7 @@ def _binding_drift() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         rows = conn.execute(
             "SELECT b.session_id, b.repo, b.slug, b.path FROM bindings b"
             " WHERE COALESCE(b.slug, '') <> ''"
+            "   AND COALESCE(b.mode, '') <> 'external'"
             "   AND NOT EXISTS (SELECT 1 FROM workspaces w"
             "                    WHERE w.repo = b.repo AND w.slug = b.slug)"
         ).fetchall()
@@ -176,6 +184,49 @@ def _binding_drift() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         if not path or not Path(path).exists():
             dead.append({**item, "reason": "binding path is gone"})
     return orphan, dead
+
+
+def _external_drift() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """External-directory drift, split from managed bindings on mode='external'.
+
+    External bindings carry ``slug=dirname`` and never have a workspaces row,
+    so the orphan query would have reported every one of them. Per the policy:
+    a live external binding is healthy, an existing directory whose binding
+    sessions are all ended is abandoned, and a directory that is gone is
+    missing. Grouping by path matters because several sessions may have bound
+    the same external directory.
+    """
+    abandoned: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    try:
+        conn = db.connect()
+        rows = conn.execute(
+            "SELECT b.session_id, b.repo, b.slug, b.path, b.session_ended_at"
+            " FROM bindings b WHERE b.mode = 'external'"
+        ).fetchall()
+    except Exception:
+        logger.debug("reconcile: could not read external bindings", exc_info=True)
+        return abandoned, missing
+    by_path: dict[str, list[Any]] = {}
+    for row in rows:
+        by_path.setdefault(str(row["path"] or ""), []).append(row)
+    for path, group in by_path.items():
+        gone = not path or not Path(path).exists()
+        all_ended = all(str(row["session_ended_at"] or "") for row in group)
+        if not gone and not all_ended:
+            continue
+        for row in group:
+            item = {
+                "session_id": row["session_id"],
+                "repo": row["repo"],
+                "slug": row["slug"],
+                "path": row["path"],
+            }
+            if gone:
+                missing.append({**item, "reason": "external directory is gone"})
+            else:
+                abandoned.append({**item, "reason": "all binding sessions ended"})
+    return abandoned, missing
 
 
 def _dead_capacity_rows() -> list[dict[str, Any]]:

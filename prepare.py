@@ -99,6 +99,61 @@ def _is_ignored(workspace: Path, rel: str) -> bool:
     return proc.returncode == 0
 
 
+def _git_env_for(path: Path) -> dict[str, str]:
+    """An environment that lets git find the repo backing ``path``."""
+    env = dict(os.environ)
+    if not (path / ".git").exists():
+        # jj workspaces carry only .jj: the shared .git lives in the MAIN
+        # workspace, so plain `git -C <ws>` dies with "not a git repository".
+        # `.jj/repo` is a file holding a relative path to the main repo dir;
+        # point git at the sibling .git with this workspace as the work tree.
+        try:
+            repo_link = path / ".jj" / "repo"
+            if repo_link.exists():
+                target = Path(repo_link.read_text().strip())
+                main_repo = (path / ".jj" / target).resolve()
+                git_dir = main_repo.parent.parent / ".git"
+                if git_dir.exists():
+                    env["GIT_DIR"] = str(git_dir)
+                    env["GIT_WORK_TREE"] = str(path)
+        except Exception:
+            # Best-effort GIT_DIR detection only; if we cannot resolve the
+            # parent git dir the caller falls back to running inside `path`.
+            pass
+    return env
+
+
+def _ignored_files(repo_root: Path) -> list[str]:
+    """The gitignored files present in the source repo, sorted.
+
+    WHY: ignored files (``.env``, local config, build junk) are NOT copied
+    into a new workspace - ignored means intentionally untracked, and copying
+    multiplies secret sprawl. The creation result reports them instead so the
+    caller knows exactly what did not propagate.
+    """
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            env=_git_env_for(repo_root),
+        )
+    except Exception:
+        return []
+    if proc.returncode != 0:
+        return []
+    return sorted({line for line in proc.stdout.splitlines() if line.strip()})
+
+
 def _copy_files(
     repo_root: Path, workspace: Path, files: list[str]
 ) -> tuple[list[str], list[str], list[str]]:
@@ -214,6 +269,7 @@ def run_prepare(
             "ok": bool,
             "copied": [str, ...],
             "skipped": [str, ...],
+            "ignored_files": [str, ...],  # gitignored files in the source repo
             "command": {"ran": bool, "exit_code": int | None, "output_tail": str},
             "duration_s": float,
             "error": str,        # only when something went wrong
@@ -229,6 +285,7 @@ def run_prepare(
         "ok": True,
         "copied": [],
         "skipped": [],
+        "ignored_files": [],
         "command": {"ran": False, "exit_code": None, "output_tail": ""},
         "duration_s": 0.0,
     }
@@ -239,7 +296,7 @@ def run_prepare(
 
     enabled = bool(_settings_value(cfg, "prepare_enabled", True))
     command = str(_settings_value(cfg, "prepare_command", "") or "")
-    files_raw = _settings_value(cfg, "prepare_files", [".env"])
+    files_raw = _settings_value(cfg, "prepare_files", [])
     files = [str(f) for f in files_raw] if isinstance(files_raw, list) else []
     try:
         timeout = int(_settings_value(cfg, "prepare_timeout_seconds", 300))
@@ -249,6 +306,10 @@ def run_prepare(
 
     repo_root = Path(repo_path)
     workspace = Path(workspace_path)
+    # Report what exists in the source repo even when prepare is disabled:
+    # ignored files never propagate unless copied explicitly.
+    if repo_root.is_dir():
+        result["ignored_files"] = _ignored_files(repo_root)
 
     try:
         if not enabled:
@@ -342,6 +403,7 @@ def prepare_for_new(repo_name: str, workspace_path: str | os.PathLike[str]) -> d
             "ok": False,
             "copied": [],
             "skipped": [],
+            "ignored_files": [],
             "command": {"ran": False, "exit_code": None, "output_tail": ""},
             "duration_s": 0.0,
             "error": f"could not find the repo {repo_name!r}: {type(exc).__name__}: {exc}",
@@ -373,10 +435,12 @@ def with_prepare(
             "ok": False,
             "copied": [],
             "skipped": [],
+            "ignored_files": [],
             "command": {"ran": False, "exit_code": None, "output_tail": ""},
             "duration_s": 0.0,
             "error": f"{type(exc).__name__}: {exc}",
         }
+    response["ignored_files"] = list(response["prepare"].get("ignored_files") or [])
     return response
 
 
