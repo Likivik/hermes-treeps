@@ -178,12 +178,12 @@ def _stop(**kw):
 
 @needs_workspace_remove
 def test_a_stopped_dirty_child_is_reclaimed_and_its_work_survives(child_workspace):
-    """The tree is gone right away, and its work became a commit.
+    """A dirty child is HELD and reported: its work stays on disk.
 
-    Prevents: the whole point of the wiring - a finished child's tree is
-    dead weight, and the work in it must survive as a snapshot commit.
+    The policy is fail-closed: no trigger may delete a tree that still
+    holds unsaved work. The stop flow reports the dirty state and leaves
+    the tree (and its ledger row) alone.
     """
-    repo = child_workspace["repo"]
     child = child_workspace["child"]
     (child / "work.txt").write_text("the child's work\n")
 
@@ -191,43 +191,29 @@ def test_a_stopped_dirty_child_is_reclaimed_and_its_work_survives(child_workspac
 
     rows = _wait_for_report()
     assert len(rows) == 1, rows
-    reclaim = _wait_for_reclaim(child.name)
-    assert reclaim is not None, "the reclamation was not recorded"
-    assert reclaim["snapshot_commit_id"], reclaim
-    assert reclaim["was_dirty"] is True, reclaim
-    assert not child.exists(), "the tree should be gone after the reclamation"
+    assert rows[0]["dirty"] == "dirty", rows[0]
 
-    # The snapshot commit is REAL: it resolves in the main workspace and it
-    # holds the child's file.
-    shown = subprocess.run(
-        ["jj", "log", "-r", reclaim["snapshot_commit_id"], "--no-graph", "-T", "commit_id"],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-    )
-    assert shown.returncode == 0, shown.stderr
-    content = subprocess.run(
-        ["jj", "file", "show", "-r", reclaim["snapshot_commit_id"], "work.txt"],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-    )
-    assert content.returncode == 0, content.stderr
-    assert content.stdout.strip() == "the child's work", content.stdout
+    deadline = time.time() + 5.0
+    record = None
+    while time.time() < deadline:
+        record = STORE.db.read_workspace(str(child))
+        if record and record.get("dirty_hold"):
+            break
+        time.sleep(0.02)
+    assert record is not None and record.get("dirty_hold"), record
+    assert STORE.db.read_child_reclaim_by_slug(child.name) is None
+    assert child.exists(), "a dirty child tree must be held, not deleted"
+    assert (child / "work.txt").read_text() == "the child's work\n"
 
 
 @needs_workspace_remove
 def test_the_report_row_and_the_reclaim_row_are_linked(child_workspace):
-    """The report finds its reclamation, and with it the snapshot commit id.
+    """The report finds its reclamation row for a clean child.
 
-    WHY this is a linkage and not a copied column: the report row already
-    carries the workspace slug and repo, which are the primary key of the
-    reclamation table. So the join is a query - no schema change, and no
-    second copy of the commit id that could drift away from the reclamation
-    that produced it.
+    The report row carries the workspace slug and repo, which are the
+    primary key of the reclamation table: the join is a query.
     """
     child = child_workspace["child"]
-    (child / "work.txt").write_text("work\n")
 
     _stop()
 
@@ -243,7 +229,6 @@ def test_the_report_row_and_the_reclaim_row_are_linked(child_workspace):
 
     linked = STORE.db.read_child_reclaim_for_report(report)
     assert linked is not None, "the report is not linked to its reclamation"
-    assert linked["snapshot_commit_id"], linked
     assert linked["slug"] == child.name, linked
     assert linked["snapshot_commit_id"] == reclaim["snapshot_commit_id"], linked
 
@@ -310,7 +295,6 @@ def test_the_stop_flow_reclaims_a_tree_whose_session_was_live(child_workspace):
     test, it is a coin flip.
     """
     child = child_workspace["child"]
-    (child / "work.txt").write_text("work\n")
     # The child's session is LIVE: no session_ended_at. The stop flow
     # stamps it ended and reclaims anyway - that is the contract.
     #
@@ -437,13 +421,10 @@ def test_a_broken_reclamation_never_breaks_the_report(child_workspace, monkeypat
 
 @needs_workspace_remove
 def test_the_report_still_says_dirty_after_the_reclamation(child_workspace):
-    """The report describes the tree at stop time, not after the snapshot.
+    """The report describes the tree at stop time; a dirty tree is then HELD.
 
-    WHY this matters: the reclamation snapshots the dirty tree into a
-    commit and removes it. A report that re-checked the tree afterwards
-    would say "clean" - about a tree that no longer exists, and whose work
-    is sitting in a commit. The order (report, then reclaim) is what keeps
-    the report honest.
+    A clean child is reclaimed after the report; a dirty one is held with
+    its dirty_hold marker, so the report's "dirty" is still true.
     """
     child = child_workspace["child"]
     (child / "work.txt").write_text("work\n")
@@ -455,10 +436,16 @@ def test_the_report_still_says_dirty_after_the_reclamation(child_workspace):
     assert rows[0]["dirty"] == "dirty", (
         f"the report lost the pre-reclaim dirty state: {rows[0]}"
     )
-    # And the reclamation really did happen after the report.
-    reclaim = _wait_for_reclaim(child.name)
-    assert reclaim is not None, "the reclamation never ran"
-    assert not child.exists()
+    deadline = time.time() + 5.0
+    record = None
+    while time.time() < deadline:
+        record = STORE.db.read_workspace(str(child))
+        if record and record.get("dirty_hold"):
+            break
+        time.sleep(0.02)
+    assert record is not None and record.get("dirty_hold"), record
+    assert STORE.db.read_child_reclaim_by_slug(child.name) is None
+    assert child.exists(), "the dirty tree must be held"
 
 
 # ── the wiring is inside the report thread ──────────────────────────────────

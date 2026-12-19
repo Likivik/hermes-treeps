@@ -190,11 +190,11 @@ def plugin_root(tmp_path, monkeypatch):
 
 @needs_workspace_remove
 def test_a_dirty_child_is_reclaimed_and_its_work_becomes_a_commit(jj_repo, monkeypatch):
-    """The dirty tree is snapshotted into a commit, and the commit is recorded.
+    """A dirty child is HELD, not deleted: the dirty-tree guard is fail-closed.
 
-    Prevents: the reclamation deleting a child's uncommitted work - the
-    whole point of "reclaim immediately" is that it is SAFE, and the only
-    thing that makes it safe is the snapshot.
+    The old path snapshotted the dirty tree into a commit and removed it.
+    The policy is: no trigger may delete a tree that still holds unsaved
+    work; it is held and reported for the user / owning session.
     """
     repo = jj_repo["repo"]
     child = jj_repo["child"]
@@ -205,37 +205,22 @@ def test_a_dirty_child_is_reclaimed_and_its_work_becomes_a_commit(jj_repo, monke
 
     out = STORE.reclaim_child_workspace(child)
 
-    assert out["ok"], out
+    assert not out["ok"], out
+    assert out["reason"] == "worktree_dirty_hold", out
     assert out["was_dirty"] is True, out
-    assert out["snapshot_commit_id"], out
-    assert not child.exists(), "the tree should be gone after the reclamation"
-
-    # The snapshot commit is REAL: it resolves in the main workspace and it
-    # holds the child's file.
-    shown = subprocess.run(
-        ["jj", "log", "-r", out["snapshot_commit_id"], "--no-graph", "-T", "commit_id"],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-    )
-    assert shown.returncode == 0, shown.stderr
-    assert out["snapshot_commit_id"] in shown.stdout, shown.stdout
-    content = subprocess.run(
-        ["jj", "file", "show", "-r", out["snapshot_commit_id"], "work.txt"],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-    )
-    assert content.returncode == 0, content.stderr
-    assert content.stdout.strip() == "the child's work", content.stdout
+    assert child.exists(), "a dirty child tree must be held, not deleted"
+    assert (child / "work.txt").read_text() == "the child's work\n"
+    assert STORE.db.read_child_reclaim("repo", child.name) is None
+    record = STORE.db.read_workspace(str(child))
+    assert record is not None and record.get("dirty_hold"), record
 
 
 @needs_workspace_remove
 def test_the_snapshot_commit_id_is_recorded_in_the_database(jj_repo, monkeypatch):
-    """The commit id lands in the database: the DB is the index of the work.
+    """A dirty hold is recorded in the database and creates no reclaim row.
 
-    Prevents: the work surviving in the store with nothing pointing at it.
-    jj never auto-gcs, so an unrecorded snapshot is unreachable in practice.
+    The row is the reconciler's index: a held tree is reported as drift
+    (worktree_dirty_hold) instead of disappearing from the ledger.
     """
     repo = jj_repo["repo"]
     child = jj_repo["child"]
@@ -244,13 +229,12 @@ def test_the_snapshot_commit_id_is_recorded_in_the_database(jj_repo, monkeypatch
     _record(child)
     _ended()
 
-    out = STORE.reclaim_child_workspace(child)
+    STORE.reclaim_child_workspace(child)
 
-    row = STORE.db.read_child_reclaim("repo", child.name)
-    assert row is not None, "the reclamation was not recorded"
-    assert row["snapshot_commit_id"] == out["snapshot_commit_id"], row
-    assert row["was_dirty"] is True, row
-    assert row["reclaimed_at"], row
+    assert STORE.db.read_child_reclaim("repo", child.name) is None
+    record = STORE.db.read_workspace(str(child))
+    assert record is not None, "the workspace row must survive a dirty hold"
+    assert record.get("dirty_hold"), record
 
 
 @needs_workspace_remove
@@ -319,25 +303,19 @@ def test_the_jj_registration_is_gone_even_when_jj_says_no_such_workspace(
 ):
     """A removal that jj did not do is reported, not counted as a success.
 
-    Prevents: the silent half-failure. ``jj workspace remove`` given a
-    PATH prints "Warning: No such workspace" and STILL EXITS 0 - so a
-    caller that only checks the return code believes the workspace was
-    removed, while jj still has it registered and the next
-    ``jj workspace add`` of that name fails. The reclamation must verify
-    that the registration is really gone.
-
-    The tree is DIRTY on purpose: the dirty path is the one that runs
-    ``jj workspace remove``, which is the command with the exit-0 trap.
+    ``jj workspace forget`` exits 0 even when it did nothing; the caller
+    must verify the registration is really gone before claiming success.
+    The tree is clean on purpose - the teardown path only runs for a clean
+    tree now that the dirty guard holds dirty ones.
     """
     repo = jj_repo["repo"]
     child = jj_repo["child"]
     monkeypatch.setattr(STORE, "find_repo", lambda name: repo)
-    (child / "work.txt").write_text("work\n")
     _record(child)
     _ended()
 
-    # Make the removal a no-op: pretend jj removed a workspace it never had.
-    monkeypatch.setattr(STORE, "_jj_workspace_remove", lambda repo_path, slug: (True, ""))
+    # Make the unregister a no-op: pretend jj forgot a workspace it never had.
+    monkeypatch.setattr(STORE, "_jj_workspace_forget", lambda repo_path, slug: (True, ""))
 
     out = STORE.reclaim_child_workspace(child)
 
@@ -352,18 +330,15 @@ def test_the_jj_registration_is_gone_even_when_jj_says_no_such_workspace(
 
 @needs_workspace_remove
 def test_the_reclamation_uses_the_workspace_name_not_its_path(jj_repo, monkeypatch):
-    """``jj workspace remove`` takes a NAME; a path makes jj exit 0 and do nothing.
+    """``jj workspace forget`` takes a NAME; a path makes jj do nothing.
 
-    WHY this is a test and not a comment: jj answers a path with
-    "Warning: No such workspace" on stdout and a return code of 0. The
-    reclamation therefore has to pass the NAME (the plugin creates its
-    workspaces with ``jj workspace add <path> --name <slug>``) - and the
-    result has to be verified against ``jj workspace list``.
+    The reclamation passes the NAME (the plugin creates its workspaces with
+    ``jj workspace add <path> --name <slug>``) - and the result is verified
+    against ``jj workspace list``.
     """
     repo = jj_repo["repo"]
     child = jj_repo["child"]
     monkeypatch.setattr(STORE, "find_repo", lambda name: repo)
-    (child / "work.txt").write_text("work\n")
     _record(child)
     _ended()
 
@@ -452,17 +427,14 @@ def test_a_git_only_worktree_is_skipped(tmp_path, monkeypatch):
 
 @needs_workspace_remove
 def test_reclaiming_twice_is_a_no_op_success(jj_repo, monkeypatch):
-    """The second call succeeds and does not lose the first snapshot id.
+    """The second call succeeds and is idempotent.
 
     Prevents: a retry (a hook firing twice, an operator running the command
-    again) reporting a failure - or worse, overwriting the recorded
-    snapshot id with the second call's empty one, which would strand the
-    child's work in the store with nothing pointing at it.
+    again) reporting a failure - or overwriting the recorded snapshot id.
     """
     repo = jj_repo["repo"]
     child = jj_repo["child"]
     monkeypatch.setattr(STORE, "find_repo", lambda name: repo)
-    (child / "work.txt").write_text("work\n")
     _record(child)
     _ended()
 
@@ -498,7 +470,6 @@ def test_reclaiming_twice_through_the_batch_path_is_a_no_op_success(
         check=True,
         capture_output=True,
     )
-    (child / "work.txt").write_text("work\n")
     monkeypatch.setattr(STORE, "find_repo", lambda name: repo)
     _record(child)
     _ended()
@@ -524,19 +495,29 @@ def test_all_children_reclaims_exactly_the_ended_children(tmp_path, monkeypatch)
     Prevents: a sweep that reclaims a workspace a running session is still
     using - the child is still working in it.
     """
+    if not JJ_VERSION:
+        pytest.skip("jj not installed")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["jj", "git", "init", "--colocate", str(repo)], check=True, capture_output=True)
+    subprocess.run(["jj", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
     root = tmp_path / "repos" / ".workspaces" / "repo"
+    root.mkdir(parents=True)
     monkeypatch.setattr(STORE, "repo_dir", lambda: tmp_path / "repos")
     monkeypatch.setattr(STORE, "settings", lambda: {
         "repo_dir": str(tmp_path / "repos"),
         "workspace_root": str(tmp_path / "repos" / ".workspaces"),
         "repo_roots": [str(tmp_path)],
     })
-    monkeypatch.setattr(STORE, "find_repo", lambda name: tmp_path / "repo")
+    monkeypatch.setattr(STORE, "find_repo", lambda name: repo)
 
     ended_ws = root / "repo-child-ended"
     live_ws = root / "repo-child-live"
-    ended_ws.mkdir(parents=True)
-    live_ws.mkdir(parents=True)
+    for ws in (ended_ws, live_ws):
+        subprocess.run(
+            ["jj", "workspace", "add", str(ws), "--name", ws.name],
+            cwd=repo, check=True, capture_output=True,
+        )
     _record(ended_ws, sessions=("child-ended",))
     _record(live_ws, sessions=("child-live",))
     _ended(("child-ended",))

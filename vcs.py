@@ -326,15 +326,32 @@ def init_colocated(path: Path) -> Path:
 def dirty(ws: Path) -> bool:
     """True when the workspace has changes that retiring would lose.
 
+    FAIL-CLOSED: anything unknown counts as dirty. A non-zero exit, any
+    stderr, a missing tree, a directory that is neither a jj workspace nor a
+    real git checkout, or an exception all mean "held", never "clean" - the
+    old code parsed git's empty stdout on a broken checkout as clean, so
+    retirement deleted a tree the check could not inspect.
+
     The plugin's own bookkeeping is ignored: it is not work, and counting it
     would make every workspace permanently unretireable.
     """
     try:
+        if not ws.exists():
+            return True
         if detect(ws) == JJS:
             out = _run_raw(["jj", "diff", "--summary"], cwd=ws, timeout=60)
+            if out.returncode != 0 or (out.stderr or "").strip():
+                return True
             lines = [ln for ln in (out.stdout or "").splitlines() if ".hermes/" not in ln]
             return bool(lines)
+        if not (ws / ".git").exists():
+            # Not a git checkout (and detect saw no .jj): no clean concept,
+            # so held. `git status` in a plain directory may even discover an
+            # enclosing repo and report that repo's state.
+            return True
         out = _run_raw(["git", "status", "--porcelain"], cwd=ws, timeout=60)
+        if out.returncode != 0 or (out.stderr or "").strip():
+            return True
         lines = [ln for ln in (out.stdout or "").splitlines() if ".hermes/" not in ln]
         return bool(lines)
     except Exception:
@@ -366,12 +383,14 @@ def dirty_state(ws: Path) -> str | None:
             return None
         if detect(ws) == JJS:
             out = _run_raw(["jj", "diff", "--summary"], cwd=ws, timeout=60)
-            if out.returncode != 0:
+            if out.returncode != 0 or (out.stderr or "").strip():
                 return None
             lines = [ln for ln in (out.stdout or "").splitlines() if ".hermes/" not in ln]
             return "dirty" if lines else "clean"
+        if not (ws / ".git").exists():
+            return None
         out = _run_raw(["git", "status", "--porcelain"], cwd=ws, timeout=60)
-        if out.returncode != 0:
+        if out.returncode != 0 or (out.stderr or "").strip():
             return None
         lines = [ln for ln in (out.stdout or "").splitlines() if ".hermes/" not in ln]
         return "dirty" if lines else "clean"
@@ -474,6 +493,53 @@ def branches(ws: Path) -> set[str]:
     except Exception:
         return set()
     return names
+
+
+def local_branches(ws: Path) -> set[str]:
+    """Branch/bookmark names that belong to THIS working copy.
+
+    Unlike :func:`branches` (which lists what the repo holds), this asks what
+    the working-copy commit itself carries - the session-local branch that
+    teardown may delete once the tree is clean.
+    """
+    try:
+        if detect(ws) == JJS:
+            out = _run_raw(
+                ["jj", "log", "-r", "@", "--no-graph", "-T",
+                 'bookmarks.map(|b| b.name()).join("\\n")'],
+                cwd=ws, timeout=30,
+            )
+            if out.returncode != 0 or (out.stderr or "").strip():
+                return set()
+            return {ln.strip() for ln in (out.stdout or "").splitlines() if ln.strip()}
+        out = _run_raw(["git", "-C", str(ws), "branch", "--show-current"], timeout=30)
+        if out.returncode != 0 or (out.stderr or "").strip():
+            return set()
+        name = (out.stdout or "").strip()
+        return {name} if name else set()
+    except Exception:
+        return set()
+
+
+def delete_branch(repo: Path, name: str, kind: str = "auto") -> None:
+    """Delete a session-local branch/bookmark, idempotently.
+
+    Raises when the VCS refuses for a reason other than "already gone": a
+    teardown that leaves metadata behind is a partial failure, not success.
+    """
+    if not name:
+        return
+    kind = kind if kind in (JJS, GIT) else detect(repo)
+    if kind == JJS:
+        proc = _run_raw(["jj", "-R", str(repo), "bookmark", "delete", name], timeout=60)
+    else:
+        proc = _run_raw(["git", "-C", str(repo), "branch", "-D", name], timeout=60)
+    if proc.returncode != 0:
+        noise = ((proc.stderr or "") + (proc.stdout or "")).strip()
+        low = noise.lower()
+        if "not found" in low or "does not exist" in low or "no such bookmark" in low:
+            return
+        raise WorkspaceError(f"branch deletion failed for {name}: {noise[:300]}")
 
 
 def remote_url(ws: Path) -> str:
