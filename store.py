@@ -546,12 +546,17 @@ def bind_session(ws: Path, session_id: str) -> dict[str, Any]:
 
 
 def detach(ws: Path, session_id: str) -> None:
-    """Remove a session from a workspace's binding (the 1:1 rule: rebinding
-    detaches the old tree instead of letting two claim the session)."""
+    """Move a session's claim on a workspace into the ledger.
+
+    The creator link is not deleted outright: the membership row is stamped
+    end_reason='detached' and the history stays. The workspace record still
+    stops listing the session as live (read_workspace hides non-bound
+    memberships), so the 1:1 rule and retire's live-session guard hold.
+    """
     record = read_record(ws)
     if record is None:
         return
-    db.remove_workspace_session(
+    db.detach_membership(
         str(record.get("repo") or ""), str(record.get("slug") or ""), session_id
     )
 

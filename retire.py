@@ -130,6 +130,9 @@ def _retire_checked(
     except WorkspaceError as exc:
         _stamp_hold(ws, record, "teardown_hold", str(exc))
         raise WorkspaceError(f"refusing to retire {slug}: {exc}") from exc
+    db.end_memberships_for_workspace(
+        str(record.get("repo") or ""), str(record.get("slug") or slug), "retired"
+    )
     db.delete_workspace(
         str(record.get("repo") or ""), str(record.get("slug") or slug), include_bindings=True
     )
@@ -744,6 +747,7 @@ def _forget_child_records(record: dict[str, Any], out: dict[str, Any]) -> None:
     if not repo or not slug:
         return
     try:
+        db.end_memberships_for_workspace(repo, slug, "retired")
         db.delete_workspace(repo, slug)
     except Exception as exc:
         logger.warning("could not delete the records of %s: %s", slug, exc)
