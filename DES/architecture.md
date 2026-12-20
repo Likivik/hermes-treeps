@@ -224,15 +224,48 @@ it is cleaned by hand, once, with evidence saved (delete-over-backfill rule):
 
 1. Fix the mass-stamper: `_on_session_finalize` must stop stamping
    `session_ended_at` on paused-but-live sessions (detach is not death).
-2. Deploy #82 (`on_session_end`) + gateway restart — merged, not yet live.
+   **Done** — PR #84 (merged 2026-12-19); deployed 2026-12-20 with the
+   gateway restart.
+2. Deploy #82 (`on_session_end`) + gateway restart. **Done** — live checkout
+   moved to `4223b89` and the gateway restarted 2026-12-20 02:20.
 3. Un-stamp the wrongly-ended live bindings (hand repair, evidence saved).
-4. Hand-clean legacy trees and rows (incl. the six `/tmp` probe rows).
+   **Done 2026-12-20** — 21 rows (the stamper kept firing until the restart),
+   backup at `~/.hermes/cache/scratch/data.db.bak-unstamp-20261220`.
+4. Hand-clean legacy trees and rows. **Partly done 2026-12-20** — the six
+   `/tmp` probe rows deleted (152 rows remain); the 90 dead-path rows are
+   audited and awaiting the user's go. External bindings are hands-off.
 5. Implement membership table with end-reason + currentlyBound split.
+   **Done** — PR #90 (merged 2026-12-19).
 6. Implement creation-side rules: creator-forever invariant, full-id naming,
-   fail-closed child base, ignored-files report.
+   fail-closed child base, ignored-files report. **Done** — PR #88
+   (merged 2026-12-19).
 7. Implement triggers: `on_session_delete` (delete/prune/archive) +
-   reconciliation against state.db as safety net.
-8. Implement dirty guard + vcs-aware teardown for managed trees.
+   reconciliation against state.db as safety net. **Done** — PR #89
+   (merged 2026-12-19).
+8. Implement dirty guard + vcs-aware teardown for managed trees. **Done** —
+   PR #87 (merged 2026-12-19).
+
+Post-audit TODOs 9–18: **all done** via PRs #84–#90 (see the audit section
+below for what each was).
+
+Gate TODOs (decided 2026-12-20, chat thread):
+
+19. **Chatting-mode capability block.** While a binding is in `chatting`
+    mode the gate refuses the mutating tool set — terminal (wholesale;
+    parsing shell strings to separate a quick `ls` from mutations is a
+    leaky sieve), `execute_code`, `write_file`, `patch`, `browser_exec`,
+    `computer_use`, `cronjob_manage`, `process_manage` — with a block
+    message routing to `ws_new`. Reads stay available via the dedicated
+    read-only tools (`read_file`, `search_files`), preserving the
+    "read-only diagnosis is never gated" principle.
+20. **Repo-mode path confinement (repo roots only).** For a bound session,
+    mutating tool calls whose target (or terminal workdir) falls under a
+    repo root **other than the bound workspace** are blocked; scratch,
+    `/tmp` and hermes home stay allowed. `ws_new` and the treeps tools are
+    exempt — the sanctioned rebind route (abandoned-on-rebind through the
+    membership ledger). Honest limit: parameter-level checks are airtight,
+    free-form shell strings are best-effort even with root scoping — a true
+    seal needs a sandbox (future work, out of scope).
 
 ## Design check (TLA+ / TLC, 2026-12-19)
 
@@ -268,6 +301,30 @@ flip between the design and the current code.
 
 Bounds: 2 sessions, 2 trees, no external-delete or membership end-reason
 data modelled — bounded model check, "no violation found", not a proof.
+
+## Design check — gate extension (TLA+ / TLC, 2026-12-20)
+
+Spec: `~/.hermes/cache/scratch/treeps-lifecycle/TreepsGate.tla` — extends
+the lifecycle spec with the gate state machine (`unbound` / `chat` / `repo`),
+a mutating `Attempt`, an unsanctioned `RawWorktree` creation, and two guard
+switches (`GuardChatCapability` = TODO 19, `GuardRepoRootConfine` = TODO 20).
+The original four invariants are still checked, plus two new ones:
+
+- `ChatNeverMutates` — a chatting session never executes a mutating call.
+- `TreesOnlyViaBind` — every tree is a treeps-minted tree; raw
+  worktrees/clones never come into existence outside the mint path.
+
+**Outcomes** (2 sessions × 2 trees, bounded):
+
+- **Both guards ON**: all six invariants hold (10,855 states, depth 11).
+- **`GuardChatCapability` off** (today's code): `ChatNeverMutates` violated
+  in ≤ 5 steps — a chatting session executes a mutating call.
+- **`GuardRepoRootConfine` off** (today's code): `TreesOnlyViaBind` violated
+  in ≤ 5 steps — a repo-mode session creates a raw tree outside treeps.
+
+Free-form shell strings are modelled as atomic actions; the model says the
+guards close the modelled bypasses, not every shell escape (see TODO 20's
+honest limit). Bounded check, "no violation found", not a proof.
 
 ## Code misalignments (audit 2026-12-19)
 
