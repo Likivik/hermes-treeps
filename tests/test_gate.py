@@ -74,10 +74,16 @@ def test_bound_session_is_not_gated(state_home, tmp_path):
     assert _gate("terminal", "sid-bound") is None
 
 
-def test_chatting_session_is_not_gated(state_home):
-    """'Just chatting' is deliberately unrestricted."""
+def test_chatting_session_blocks_mutators_but_keeps_reads(state_home):
+    """'Just chatting' is talk-only: mutating tools are capability-blocked (TODO 19).
+
+    Reads stay open via read_file/search_files; the block routes to ws_new.
+    """
     STORE.mark_chatting("sid-chat")
-    assert _gate("terminal", "sid-chat") is None
+    res = _gate("terminal", "sid-chat")
+    assert res is not None and res["action"] == "block"
+    assert "ws_new" in res["message"]
+    assert _gate("read_file", "sid-chat") is None
 
 
 def test_forgetting_the_record_leaves_the_session_gated(state_home, tmp_path):
