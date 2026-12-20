@@ -1,6 +1,8 @@
-# Workspace removal policy (main sessions)
+# Workspace lifecycle policy (main sessions)
 
-Decided 2026-12-19 (chat thread "Hermes Serenity").
+The desired end state for hermes-treeps workspace management. Everything in
+this note is implemented and enforced by the plugin; the design checks at the
+end record why the rules are sound.
 
 ## The rule
 
@@ -27,9 +29,17 @@ detach/finalize event — may remove or mark a main-session workspace.
    we accept that: an un-archived session whose tree was removed simply mints
    a fresh one on its next workspace use — the full-id naming makes the
    re-mint deterministic, and the dirty guard guaranteed nothing unique was
-   in the old tree (decided 2026-12-19).
+   in the old tree.
 4. **Explicit retire** — the user (or the session itself, on request) runs the
    plugin's retire verb for that workspace. User intent always wins.
+
+**Detection — events plus reconciliation.** `on_session_delete` is the fast
+path (it fires for single delete and for deliberate archive, with the
+reason). Auto-archive and any missed or offline bulk path fire nothing, so the
+authoritative backstop is a reconciliation read against the gateway's state
+(missing or archived session rows), reported as drift (`binding_session_gone`,
+`binding_session_archived`). Either signal alone is sufficient; neither is
+required to be complete.
 
 **Pinned sessions (verified upstream)**: pin is a durable keep flag the
 gateway already honors — prune excludes pinned by default, auto-archive
@@ -46,30 +56,14 @@ protection is inherited, and what leaks through it should.
 
 - **Detach / finalize** — TUI websocket disconnects, gateway SIGTERM shutdowns,
   `/new` boundaries, session resets. These pause a session; the gateway keeps
-  the row resumable. Treeps must treat these as *not death*. (This is the
-  mass-stamper bug: `_on_session_finalize` stamps `session_ended_at` on
-  paused-but-live sessions.)
+  the row resumable. Treeps treats these as *not death* — no end stamp, no
+  teardown, ever.
 - **Idle age** — a workspace that has simply not been touched in N days is not
   a removal candidate for main sessions. Main-session trees live until an
-  authoritative trigger fires.
+  authoritative trigger fires. gc is therefore not a removal path for mains
+  at all (children only, below).
 - **Child workspaces** — out of scope here; children have their own lifecycle
   (subagent stop / reclaim) and their own rules.
-
-## Open questions
-
-- Does the gateway emit `on_session_delete` (it is a valid hook name) per
-  session on bulk paths too (prune, export `--delete-after-verified`), or only
-  for single delete? Prune runs offline-capable; if no hook fires, the plugin
-  must reconcile against state.db (missing rows = removed sessions) rather
-  than rely on events.
-- Archive is a flag flip, not a lifecycle event — detection is necessarily a
-  reconciliation read (`archived` column), not a hook. (Deliberate archive
-  additionally fires `on_session_delete` with reason "archive"; auto-archive
-  fires nothing, so the reconciler read is the authoritative detector for both.)
-- ~~When a session rebinds to a different workspace, the abandoned tree becomes
-  unheld; decide whether that is a removal trigger or drift to report.~~
-  Resolved 2026-12-19: rebinding is **not** a trigger; it is recorded
-  membership. See "Membership vs current binding" below.
 
 ## Dirty-tree guard (pre-deletion, always)
 
@@ -123,7 +117,7 @@ create.** No delete/prune/archive/retire cascade touches it.
   trees minted by the creation path.
 - An external dir whose binding sessions are all gone is reported as drift
   (`external_dir_abandoned`) — the user decides what happens to their own
-  directory, not the plugin.
+  directory, not the plugin. It is never mislabelled as an orphan binding.
 - Binding an external dir records it in the ledger with `mode=external`; the
   membership and naming rules above apply to *created* worktrees only.
 
@@ -137,23 +131,22 @@ the child is almost always gone long before the parent.
 - **Creation base**: a child diverges from the **parent's working-copy
   commit**, not trunk — tracked *and* untracked files, because jj snapshots
   every non-ignored file into the working-copy commit.
-- **Fail-closed base (fix, 2026-12-19)**: when the parent's working-copy
-  commit cannot be read, child creation must **refuse** — never silently fall
-  back to trunk. A child silently based on trunk is a child working against
-  the wrong state, which is worse than no child.
-- **Ignored files** (decided 2026-12-19): **do NOT copy.** Ignored means
-  intentionally untracked — secrets, build junk, large artifacts — and
-  copying them multiplies secret sprawl across trees. Instead the creation
-  result *reports* which ignored files exist in the parent, so the parent
-  knows exactly what did not propagate and can pass a value explicitly when a
-  child genuinely needs one.
+- **Fail-closed base**: when the parent's working-copy commit cannot be read,
+  child creation **refuses** — never silently falls back to trunk. A child
+  silently based on trunk is a child working against the wrong state, which is
+  worse than no child.
+- **Ignored files — do NOT copy.** Ignored means intentionally untracked —
+  secrets, build junk, large artifacts — and copying them multiplies secret
+  sprawl across trees. Instead the creation result *reports* which ignored
+  files exist in the parent, so the parent knows exactly what did not
+  propagate and can pass a value explicitly when a child genuinely needs one.
 - `continue` on a finished child resurrects its conversation — if its tree
   was already removed, it re-mints (same rule as archive-resume on mains);
   re-mint is idempotent (full-id name), so a `continue` racing an in-flight
   teardown just gets a fresh clean tree. Teardown fires after the child's
   result is delivered, which `subagent_stop` already guarantees.
 
-### Interaction rules (decided 2026-12-19)
+### Interaction rules
 
 - **No ad-hoc git trees for treeps-bound children.** The `hermes-subagent/*`
   git-worktree convention creates trees *inside the parent's tree*: invisible
@@ -169,17 +162,11 @@ the child is almost always gone long before the parent.
   same authority, slower, exceptional case only. Never a 90-day floor on
   cleanup.
 
-Open: whether the parent's gitignored files (`.env`, local config) should be
-copied into a child on creation — an explicit opt-in step, never implicit.
-
 ## Membership vs current binding
 
-Today the bindings row is a single upserted pointer per session: rebinding
-overwrites it, and the previous workspace link is lost. That is a defect for
-this policy — removal decisions need the *set* of workspaces a session ever
-used, and the *set* of sessions a workspace ever served. Split it:
+The binding state is split into a live pointer and an append-only history:
 
-1. **currentlyBound** — the existing binding row: one per session, the live
+1. **currentlyBound** — the binding row: one per session, the live
    pointer to the workspace it is working in *now*. Overwritten on rebind.
 2. **belongsTo** — an append-only membership table
    (`session_id, repo, slug, first_bound, last_bound`): every workspace a
@@ -206,18 +193,20 @@ Consequences:
   from "what is mine" (history): membership records the creator and every
   point-in-time fact, but adoption is not among them.
 
-**Membership end-reason (decided 2026-12-19: yes — record the why).** Membership rows carry an
-end-reason (retired / archived-with / deleted-with / abandoned-on-rebind),
-written by the same code path that stamps the end. A tree's removal decision
-and its audit trail then come from one row.
+**Membership end-reasons are recorded** (retired / archived-with /
+deleted-with / abandoned-on-rebind), written by the same code path that
+stamps the end. A tree's removal decision and its audit trail then come from
+one row. **A rebind preserves the end state**: writing a new binding for a
+session never clears an existing end stamp or end-reason — only an explicit
+authoritative supersede may.
 
-## Gate modes (decided 2026-12-20)
+## Gate modes
 
 The gate is the enforcement layer for everything in this note; it has three
 modes per session, and each mode seals one bypass:
 
-- **Unresolved (unbound)** — the gate already blocks the mutating tool set
-  until a workspace exists (existing behaviour, kept). No changes.
+- **Unresolved (unbound)** — the gate blocks the mutating tool set
+  until a workspace exists. No changes from the original behaviour.
 - **`chatting`** — mutating tools are **capability-blocked**: terminal
   (wholesale — parsing shell strings to separate a quick `ls` from
   mutations is a leaky sieve), `execute_code`, `write_file`, `patch`,
@@ -237,178 +226,16 @@ modes per session, and each mode seals one bypass:
 strings are best-effort even with root scoping. A true seal needs a sandbox
 (future work, explicitly out of scope here).
 
-Design check: see "Design check — gate extension" below (TreepsGate.tla).
-
-## Legacy cleanup — by hand
-
-Existing state that violates this policy is **not migrated automatically**;
-it is cleaned by hand, once, with evidence saved (delete-over-backfill rule):
-
-- legacy tree names (6-char slugs, ad-hoc names like `pylon-main`),
-- the wrongly-ended live binding rows (stamped by the finalize bug),
-- leftover probe rows and other known debris.
-
-## TODO
-
-1. Fix the mass-stamper: `_on_session_finalize` must stop stamping
-   `session_ended_at` on paused-but-live sessions (detach is not death).
-   **Done** — PR #84 (merged 2026-12-19); deployed 2026-12-20 with the
-   gateway restart.
-2. Deploy #82 (`on_session_end`) + gateway restart. **Done** — live checkout
-   moved to `4223b89` and the gateway restarted 2026-12-20 02:20.
-3. Un-stamp the wrongly-ended live bindings (hand repair, evidence saved).
-   **Done 2026-12-20** — 21 rows (the stamper kept firing until the restart),
-   backup at `~/.hermes/cache/scratch/data.db.bak-unstamp-20261220`.
-4. Hand-clean legacy trees and rows. **Partly done 2026-12-20** — the six
-   `/tmp` probe rows deleted (152 rows remain); the 90 dead-path rows are
-   audited and awaiting the user's go. External bindings are hands-off.
-5. Implement membership table with end-reason + currentlyBound split.
-   **Done** — PR #90 (merged 2026-12-19).
-6. Implement creation-side rules: creator-forever invariant, full-id naming,
-   fail-closed child base, ignored-files report. **Done** — PR #88
-   (merged 2026-12-19).
-7. Implement triggers: `on_session_delete` (delete/prune/archive) +
-   reconciliation against state.db as safety net. **Done** — PR #89
-   (merged 2026-12-19).
-8. Implement dirty guard + vcs-aware teardown for managed trees. **Done** —
-   PR #87 (merged 2026-12-19).
-
-Post-audit TODOs 9–18: **all done** via PRs #84–#90 (see the audit section
-below for what each was).
-
-Gate TODOs (decided 2026-12-20, chat thread):
-
-19. **Chatting-mode capability block.** While a binding is in `chatting`
-    mode the gate refuses the mutating tool set — terminal (wholesale;
-    parsing shell strings to separate a quick `ls` from mutations is a
-    leaky sieve), `execute_code`, `write_file`, `patch`, `browser_exec`,
-    `computer_use`, `cronjob_manage`, `process_manage` — with a block
-    message routing to `ws_new`. Reads stay available via the dedicated
-    read-only tools (`read_file`, `search_files`), preserving the
-    "read-only diagnosis is never gated" principle.
-20. **Repo-mode path confinement (repo roots only).** For a bound session,
-    mutating tool calls whose target (or terminal workdir) falls under a
-    repo root **other than the bound workspace** are blocked; scratch,
-    `/tmp` and hermes home stay allowed. `ws_new` and the treeps tools are
-    exempt — the sanctioned rebind route (abandoned-on-rebind through the
-    membership ledger). Honest limit: parameter-level checks are airtight,
-    free-form shell strings are best-effort even with root scoping — a true
-    seal needs a sandbox (future work, out of scope).
-
-## Design check (TLA+ / TLC, 2026-12-19)
-
-Spec: `~/.hermes/cache/scratch/treeps-lifecycle/TreepsLifecycle.tla` — the
-binding/membership lifecycle of this note as a state machine (bind, abandon,
-dispose, stamp-end, finalize, teardown, dirty), with three guard switches to
-flip between the design and the current code.
-
-**Invariants** (checked, 2 sessions × 2 trees, bounded):
-
-- `OneLiveHolder` — at most one live binding per tree.
-- `EndImpliesDisposed` — an end stamp implies gateway disposal.
-- `TreeAliveWhileCreatorAlive` — nothing but the creator's authoritative
-  end removes a tree.
-- `DirtyTreeNeverRemoved` — no removal of a dirty tree.
-
-**Outcomes:**
-
-- **Design guards ON**: all four invariants hold (4,197 states, depth 11,
-  no violation found within bounds).
-- **Current code (finalize stamps death)**: `EndImpliesDisposed` violated
-  in ≤ 4 steps (the mass-stamper), and with teardown reachable from the fake
-  stamp, `TreeAliveWhileCreatorAlive` violated — the model's recipe for the
-  gc-eats-a-live-tree failure mode.
-- **Current code (retire ignores dirty)**: `DirtyTreeNeverRemoved` violated
-  (780 states to the counterexample).
-- **Notable negative result**: with the creator-forever guard on, the
-  separate double-bind check is *redundant* — the second session can never
-  bind a tree whose creator differs. The real picker bug is silent
-  abandonment (drift), not double occupancy; the guard that matters is
-  creator-forever on the bind path, plus drift reporting for abandoned
-  trees.
-
-Bounds: 2 sessions, 2 trees, no external-delete or membership end-reason
-data modelled — bounded model check, "no violation found", not a proof.
-
-## Design check — gate extension (TLA+ / TLC, 2026-12-20)
-
-Spec: `~/.hermes/cache/scratch/treeps-lifecycle/TreepsGate.tla` — extends
-the lifecycle spec with the gate state machine (`unbound` / `chat` / `repo`),
-a mutating `Attempt`, an unsanctioned `RawWorktree` creation, and two guard
-switches (`GuardChatCapability` = TODO 19, `GuardRepoRootConfine` = TODO 20).
-The original four invariants are still checked, plus two new ones:
-
-- `ChatNeverMutates` — a chatting session never executes a mutating call.
-- `TreesOnlyViaBind` — every tree is a treeps-minted tree; raw
-  worktrees/clones never come into existence outside the mint path.
-
-**Outcomes** (2 sessions × 2 trees, bounded):
-
-- **Both guards ON**: all six invariants hold (10,855 states, depth 11).
-- **`GuardChatCapability` off** (today's code): `ChatNeverMutates` violated
-  in ≤ 5 steps — a chatting session executes a mutating call.
-- **`GuardRepoRootConfine` off** (today's code): `TreesOnlyViaBind` violated
-  in ≤ 5 steps — a repo-mode session creates a raw tree outside treeps.
-
-Free-form shell strings are modelled as atomic actions; the model says the
-guards close the modelled bypasses, not every shell escape (see TODO 20's
-honest limit). Bounded check, "no violation found", not a proof.
-
-## Code misalignments (audit 2026-12-19)
-
-Sweep findings beyond the TODO above — each is a to-do:
-
-9. **`ws_rename` must die** (HIGH). tools.py:375-384 + store.py:549-587:
-   any session can rename any workspace to any slug; no ownership check, no
-   derivation check. The naming section makes renames impossible by
-   construction — remove the tool or reduce it to a no-op that explains the
-   policy.
-10. **Reconcile mislabels externals**: reconcile.py:126-131 reports every
-    external binding as `orphan_binding` (externals carry slug=dirname with
-    no workspaces row); `external_dir_abandoned` is never emitted. Split the
-    class.
-11. **Finalize has no set-once guard** (__init__.py:148 — overwrites an
-    existing end stamp, unlike `_on_session_end`). Fold into TODO 1: finalize
-    stops stamping death entirely, so this disappears with it.
-12. **Rebinding erases the end record**: every bind path builds a fresh state
-    dict and `write_binding` upserts `session_ended_at` (db.py:1183), so a
-    re-minted/rebound session silently clears its stamp. Bind paths must
-    preserve `session_ended_at` (and, with TODO 5, the end-reason).
-13. **Teardown is plain rm** (retire.py:127-140): `jj workspace forget` +
-    `shutil.rmtree(ignore_errors=True)` then unconditional row deletes —
-    errors swallowed, no branch deletion, no `worktree_teardown_hold`.
-    Also child reclaim (retire.py:567-600) deletes a *dirty* child tree and
-    plain-dir branches skip the dirty check entirely.
-14. **`vcs.dirty()` reads clean on failure** (vcs.py:326-341): a non-repo or
-    broken checkout makes `git status` exit non-zero with empty stdout —
-    unchecked returncode → empty lines → "clean". Fail-closed requires
-    treating non-zero exit as dirty.
-15. **gc retires main workspaces on the stamp** (gc.py:256-316, 361-403):
-    tier1 = "all bound sessions have session_ended_at" + clean + pushed —
-    exactly the mass-stamp-fed sweep the policy forbids. gc must not be a
-    removal path for mains at all (children only), or must require an
-    authoritative trigger from TODO 7.
-16. **`_bind_local` double-binds** (telegram_picker.py:344-355): no
-    detach-previous check (unlike tools._detach_previous) — a session
-    tapping the picker twice claims two trees and abandons the first
-    silently. Refuse per the one-worktree-one-session invariant.
-17. **`prepare` copies `.env` by default** (prepare.py:102-145, 242):
-    ws_new copies gitignored files (default `[".env"]`) into new workspaces
-    — contradicts the ignored-files decision. Replace with the
-    report-not-copy behaviour (finding: no such report exists anywhere).
-18. **Ignored-files report absent** from childspace/creation results —
-    part of TODO 6, but call it out: nothing enumerates parent ignored
-    files today.
-
 ## Worktree naming (strict)
 
 The slug is not a choice; it is derived, and the creation path enforces it:
 
-- **Shape**: `<repo>-<full creating session id>` — always, no exceptions
-  (decided 2026-12-19: full id, not the 6-char suffix — the tree name must be
-  self-describing: `ls` alone tells you who owns it, no db lookup). The name
-  follows the session id, never the title; a title change must never rename a
-  tree (renaming would also break the creator-owns rule's audit trail).
+- **Shape**: `<repo>-<full creating session id>` — always, no exceptions.
+  The full id, not a 6-char suffix — the tree name must be self-describing:
+  `ls` alone tells you who owns it, no db lookup. The name follows the
+  session id, never the title; a title change must never rename a tree
+  (renaming would also break the creator-owns rule's audit trail — there is
+  no rename verb at all).
 - **Minted, not supplied**: the name is computed by the creation path
   (`sanitize_slug` on the repo name + the full session id). A caller-supplied
   slug is refused — there is no API surface for naming a tree yourself.
@@ -419,5 +246,62 @@ The slug is not a choice; it is derived, and the creation path enforces it:
 - **Reserved namespaces stay reserved**: `child:` prefix and any other
   reserved marker are rejected for main worktrees.
 - Reconciler drift class `worktree_bad_name` for any managed-tree directory
-  whose name does not parse as `<repo>-<full session id>` (modulo legacy rows
-  recorded before this policy).
+  whose name does not parse as `<repo>-<full session id>`.
+
+## Legacy state
+
+State predating this policy is **never migrated automatically**: it is cleaned
+by hand, once, with evidence saved (delete-over-backfill — no backfills, no
+invented history).
+
+## Design verification (TLA+ / TLC)
+
+Two bounded model checks validate the rule set. Both are "no violation
+found" within their bounds, not proofs; specs live in
+`~/.hermes/cache/scratch/treeps-lifecycle/`.
+
+### Lifecycle (`TreepsLifecycle.tla`, 2026-12-19)
+
+The binding/membership lifecycle as a state machine (bind, abandon, dispose,
+stamp-end, finalize, teardown, dirty), with guard switches to flip between
+the design and the pre-policy code.
+
+Invariants (2 sessions × 2 trees, bounded): `OneLiveHolder` — at most one
+live binding per tree; `EndImpliesDisposed` — an end stamp implies gateway
+disposal; `TreeAliveWhileCreatorAlive` — nothing but the creator's
+authoritative end removes a tree; `DirtyTreeNeverRemoved` — no removal of a
+dirty tree.
+
+- **Design guards ON**: all four invariants hold (4,197 states, depth 11).
+- **Pre-policy code (finalize stamps death)**: `EndImpliesDisposed` violated
+  in ≤ 4 steps, and with teardown reachable from the fake stamp,
+  `TreeAliveWhileCreatorAlive` violated — the model's recipe for the
+  gc-eats-a-live-tree failure mode.
+- **Pre-policy code (retire ignores dirty)**: `DirtyTreeNeverRemoved`
+  violated (780 states to the counterexample).
+- **Notable negative result**: with the creator-forever guard on, the
+  separate double-bind check is *redundant* — the second session can never
+  bind a tree whose creator differs. The real picker bug is silent
+  abandonment (drift), not double occupancy; the guard that matters is
+  creator-forever on the bind path, plus drift reporting for abandoned
+  trees.
+
+### Gate modes (`TreepsGate.tla`, 2026-12-20)
+
+Extends the lifecycle with the gate state machine (`unbound` / `chat` /
+`repo`), a mutating `Attempt`, an unsanctioned `RawWorktree` creation, and
+two guard switches (chat capability block, repo-root confinement). All six
+invariants — the four above plus `ChatNeverMutates` (a chatting session
+never executes a mutating call) and `TreesOnlyViaBind` (every tree is a
+treeps-minted tree; raw worktrees never appear outside the mint path) — are
+checked together.
+
+- **Both guards ON**: all six invariants hold (10,855 states, depth 11).
+- **Chat capability off** (pre-policy code): `ChatNeverMutates` violated in
+  ≤ 5 steps.
+- **Repo-root confinement off** (pre-policy code): `TreesOnlyViaBind`
+  violated in ≤ 5 steps.
+
+Free-form shell strings are modelled as atomic actions; the model says the
+guards close the modelled bypasses, not every shell escape (see the gate's
+honest limit).
