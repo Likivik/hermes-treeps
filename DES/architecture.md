@@ -211,6 +211,34 @@ end-reason (retired / archived-with / deleted-with / abandoned-on-rebind),
 written by the same code path that stamps the end. A tree's removal decision
 and its audit trail then come from one row.
 
+## Gate modes (decided 2026-12-20)
+
+The gate is the enforcement layer for everything in this note; it has three
+modes per session, and each mode seals one bypass:
+
+- **Unresolved (unbound)** — the gate already blocks the mutating tool set
+  until a workspace exists (existing behaviour, kept). No changes.
+- **`chatting`** — mutating tools are **capability-blocked**: terminal
+  (wholesale — parsing shell strings to separate a quick `ls` from
+  mutations is a leaky sieve), `execute_code`, `write_file`, `patch`,
+  `browser_exec`, `computer_use`, `cronjob_manage`, `process_manage`. The
+  block message routes to `ws_new`. Reads stay available via the dedicated
+  read-only tools (`read_file`, `search_files`) — the "read-only diagnosis
+  is never gated" principle survives.
+- **`repo`** — mutating calls are **confined to repo roots**: a call whose
+  target (or terminal workdir) falls under a repo root *other than the
+  bound workspace* is blocked; scratch, `/tmp`, and hermes home stay
+  allowed. `ws_new` and the treeps tools are exempt — the sanctioned rebind
+  route (abandoned-on-rebind through the membership ledger). Rebinding to
+  another repo's worktree therefore stays a first-class `ws_new` away,
+  never a raw `git worktree` away.
+
+**Honest limit**: parameter-level checks are airtight; free-form shell
+strings are best-effort even with root scoping. A true seal needs a sandbox
+(future work, explicitly out of scope here).
+
+Design check: see "Design check — gate extension" below (TreepsGate.tla).
+
 ## Legacy cleanup — by hand
 
 Existing state that violates this policy is **not migrated automatically**;
