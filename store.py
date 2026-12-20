@@ -106,6 +106,24 @@ GATED_TOOLS: dict[str, str] = {
     "delegate_task": "spawns tool-running child sessions",
 }
 
+# Tools a ``chatting`` session may NOT call (gate mode seal, TODO 19): the
+# talk-only binding refuses the mutating capability set while READ tools stay
+# open. Deliberately a SEPARATE set from GATED_TOOLS: GATED_TOOLS means
+# "resolve a workspace first" (and gates repo sessions too); this set is the
+# narrower capability block and must not change the repo gate's semantics.
+# terminal is blocked WHOLESALE - parsing shell strings to separate a read
+# from a mutation is a leaky sieve. read_file/search_files are never here.
+CHAT_MUTATING_TOOLS: frozenset[str] = frozenset({
+    "terminal",
+    "execute_code",
+    "write_file",
+    "patch",
+    "browser_exec",
+    "computer_use",
+    "cronjob_manage",
+    "process_manage",
+})
+
 
 def hermes_home() -> Path:
     """The Hermes home directory, resolved by the one implementation in db.

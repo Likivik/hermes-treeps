@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from . import capacity, childspace, db, hostapi, store
+from . import capacity, childspace, db, discovery, hostapi, store
 from . import telegram_picker as picker
 
 logger = logging.getLogger(__name__)
@@ -449,6 +449,136 @@ def _capacity_block(kw: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
 
+# ── mode seals: chatting capability block (TODO 19), repo confinement (TODO 20) ─
+
+
+def _chatting_capability_block(tool_name: str) -> dict[str, Any] | None:
+    """Refuse the mutating capability set while the binding is ``chatting``.
+
+    Reads stay open (read_file/search_files are not in CHAT_MUTATING_TOOLS);
+    the block routes the session to ws_new. terminal is wholesale: parsing
+    shell strings is the leaky sieve the design note refuses.
+    """
+    if tool_name not in store.CHAT_MUTATING_TOOLS:
+        return None
+    return {
+        "action": "block",
+        "message": (
+            f"This session is in chatting mode (talk-only): {tool_name} is a mutating "
+            "tool and is blocked.\n"
+            "Reads stay available through the dedicated read-only tools "
+            "(read_file, search_files).\n"
+            "  ws_new(repo, slug)  - start a workspace in a repo; unlocks mutating tools\n"
+            "  ws_new(path=<existing path>, rebind=true) - bind an existing checkout"
+        ),
+    }
+
+
+# The tools whose target path is parameter-level. Free-form shell strings
+# inside terminal are the design note's honest limit: only the workdir
+# parameter is checked. read_file/search_files are read-only and never gated.
+_CONFINED_TOOLS = frozenset({"terminal", "write_file", "patch"})
+_PATH_PARAM_KEYS = ("path", "file_path", "workdir", "cwd")
+
+
+def _target_paths(kw: dict[str, Any]) -> list[str]:
+    """Every path/workdir parameter on the call, args mapping or top-level."""
+    args = kw.get("args")
+    sources = [args, kw] if isinstance(args, dict) else [kw]
+    out: list[str] = []
+    for src in sources:
+        for key in _PATH_PARAM_KEYS:
+            raw = src.get(key)
+            if isinstance(raw, str) and raw.strip():
+                out.append(raw.strip())
+    return out
+
+
+def _repo_roots() -> list[Path]:
+    """The repo root directories, reusing the existing repo discovery.
+
+    discovery.local_repos is the same scan candidate_repos() reads, so the
+    confinement set and the picker can never drift apart. A deprecated
+    repo_roots entry only counts when the directory IS a repo.
+    """
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for entry in discovery.local_repos(limit=0):
+        raw = str(entry.get("local_path") or "")
+        if not raw:
+            continue
+        try:
+            p = Path(raw).expanduser().resolve()
+        except OSError:
+            continue
+        if p not in seen:
+            seen.add(p)
+            roots.append(p)
+    for raw in store.repo_roots():
+        try:
+            p = Path(str(raw)).expanduser().resolve()
+        except OSError:
+            continue
+        if (p / ".jj").exists() or (p / ".git").exists() or (p / ".git").is_file():
+            if p not in seen:
+                seen.add(p)
+                roots.append(p)
+    return roots
+
+
+def _repo_confinement_block(
+    tool_name: str, kw: dict[str, Any], state: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Block a mutating target that falls under another repo root (TODO 20).
+
+    The bound workspace, scratch, /tmp and hermes home stay allowed. Any
+    error resolving the roots is swallowed (the scan must never crash the
+    gate); the outer handler still fails closed on a broken binding read.
+    """
+    if tool_name not in _CONFINED_TOOLS:
+        return None
+    targets = _target_paths(kw)
+    if not targets:
+        return None
+    bound_raw = str(state.get("path") or "")
+    try:
+        bound: Path | None = Path(bound_raw).expanduser().resolve() if bound_raw else None
+    except OSError:
+        bound = None
+    try:
+        roots = _repo_roots()
+    except Exception:
+        logger.debug("gate: repo-root scan failed; confinement skipped", exc_info=True)
+        return None
+    for raw in targets:
+        try:
+            p = Path(raw).expanduser()
+            if not p.is_absolute():
+                # A relative path is interpreted in the session cwd (the
+                # bound workspace), never in a foreign repo root.
+                continue
+            p = p.resolve()
+        except (OSError, ValueError):
+            continue
+        if bound is not None and (p == bound or bound in p.parents):
+            continue
+        for root in roots:
+            if p == root or root in p.parents:
+                return {
+                    "action": "block",
+                    "message": (
+                        "This session is bound to workspace "
+                        f"{bound_raw or '(unknown)'}; mutating calls are confined to it.\n"
+                        f"  target: {raw}\n"
+                        f"  belongs to another repo root: {root}\n"
+                        "scratch, /tmp and hermes home stay allowed.\n"
+                        "  ws_new(repo, slug) - work in that repo from its own workspace "
+                        "(the sanctioned rebind route)"
+                    ),
+                }
+    return None
+
+
 def _on_pre_tool_call(tool_name: str = "", session_id: str = "", **kw: Any) -> dict[str, Any] | None:
     """Block repo-touching tools until the session resolves a workspace."""
     # WHY the recency tracker is NOT read here any more: it is process-global,
@@ -457,7 +587,7 @@ def _on_pre_tool_call(tool_name: str = "", session_id: str = "", **kw: Any) -> d
     # is resolved per child, in _resolve_child_parent().
     picker.note_session_id(session_id)
     try:
-        if tool_name not in store.GATED_TOOLS:
+        if tool_name not in store.GATED_TOOLS and tool_name not in store.CHAT_MUTATING_TOOLS:
             return None
         # The capacity half of the delegation gate: BEFORE any workspace
         # resolution, an over-cap delegate_task is refused and the agent is
@@ -478,6 +608,19 @@ def _on_pre_tool_call(tool_name: str = "", session_id: str = "", **kw: Any) -> d
                 identity = _identity_block(state)
                 if identity:
                     return identity
+                # Gate modes (DES/architecture.md, decided 2026-12-20): a
+                # chatting binding refuses the mutating capability set outright
+                # (TODO 19); a repo binding confines mutating target paths to
+                # the bound workspace (TODO 20). Reads stay open in both.
+                mode = str(state.get("mode") or "")
+                if mode == "chatting":
+                    cap_block = _chatting_capability_block(tool_name)
+                    if cap_block:
+                        return cap_block
+                elif mode == "repo":
+                    confine_block = _repo_confinement_block(tool_name, kw, state)
+                    if confine_block:
+                        return confine_block
                 if str(state.get("purpose") or "").startswith(store.CHILD_PURPOSE_PREFIX):
                     store.record_child_heartbeat(sid)
                 else:
